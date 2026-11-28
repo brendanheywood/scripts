@@ -1,0 +1,1 @@
+For Moodle PHPUnit in Docker, after a code or version change run `php public/admin/tool/phpunit/cli/util.php --upgrade` (the delta upgrade) rather than a full `php public/admin/tool/phpunit/cli/init.php`.
