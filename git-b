@@ -9,20 +9,32 @@ use warnings;
 
 my $msgwidth = 72;
 my $tracker = 'https://moodle.atlassian.net/browse/';
-my ($blue, $gray, $reset) = -t STDOUT ? ("\e[34m", "\e[90m", "\e[0m") : ('', '', '');
+my ($blue, $gray, $green, $orange, $magenta, $reset) = -t STDOUT ? ("\e[34m", "\e[90m", "\e[32m", "\e[38;5;208m", "\e[35m", "\e[0m") : ('', '', '', '', '', '');
 
 open(my $git, '-|', 'git', 'branch', '-vv', '--sort=committerdate', @ARGV)
     or die "Cannot run git: $!\n";
 
 my %age;
-open(my $refs, '-|', 'git', 'for-each-ref', '--format=%(refname:short)%09%(committerdate:relative)', 'refs/heads')
+chomp(my $me = `git config user.email`);
+my %theirs;
+open(my $refs, '-|', 'git', 'for-each-ref', '--format=%(refname:short)%09%(committerdate:relative)%09%(authoremail)', 'refs/heads')
     or die "Cannot run git: $!\n";
 while (<$refs>) {
     chomp;
-    my ($ref, $date) = split /\t/, $_, 2;
+    my ($ref, $date, $email) = split /\t/, $_, 3;
     $age{$ref} = $date;
+    $theirs{$ref} = 1 if $email ne "<$me>";
 }
 close($refs);
+
+my %on_origin;
+open(my $origin, '-|', 'git', 'for-each-ref', '--format=%(refname:lstrip=3)', 'refs/remotes/origin')
+    or die "Cannot run git: $!\n";
+while (<$origin>) {
+    chomp;
+    $on_origin{$_} = 1;
+}
+close($origin);
 
 my @rows;
 my $width = 0;
@@ -47,8 +59,10 @@ for my $row (@rows) {
     }
     my ($marker, $name, $date, $rest) = @$row;
     my $upstream = '';
+    my $other = 0;
     if ($rest =~ s/^\[([^\/\]:]+)\/([^:\]]+)([^\]]*)\]\s*//) {
         my ($remote, $branch, $status) = ($1, $2, $3);
+        $other = 1 if $remote ne 'origin';
         $upstream = '[' . ($branch eq $name ? $remote : "$remote/$branch") . "$status]";
     } elsif ($rest =~ s/^(\[[^\]]*\])\s*//) {
         $upstream = $1;
@@ -59,7 +73,9 @@ for my $row (@rows) {
         my $gap = $msgwidth - length($rest) + 4;
         $msg .= join '', map { $_ && $_ < $gap - 1 && (length($rest) + $_) % 2 == 1 ? "$gray.$reset" : ' ' } 0 .. $gap - 1;
     }
-    print $marker . $name . (' ' x ($width - length $name)) . " "
+    my $color = !$on_origin{$name} ? $orange : ($theirs{$name} || $other) ? $magenta : $marker =~ /\*/ ? $green : '';
+    my $reset_name = $color ? $reset : '';
+    print $color . $marker . $name . $reset_name . (' ' x ($width - length $name)) . " "
         . $date . (' ' x ($agewidth - length $date)) . " " . $msg . $upstream . "\n";
     if ($name =~ /(MDL-\d+)/) {
         print ' ' x (length($marker) + $width + 1 + $agewidth + 1), "$blue$tracker$1$reset\n";
