@@ -1,0 +1,67 @@
+#!/usr/bin/perl
+# List branches like `git branch -vv`, sorted by commit date, with:
+#  - MDL backport branches (MDL-xxx-name-MOODLE_nnn_STABLE) hidden
+#  - the name column shrunk to fit what is shown
+#  - the age of the last commit
+#  - a tracker link on its own line, aligned with the third column
+use strict;
+use warnings;
+
+my $msgwidth = 72;
+my $tracker = 'https://moodle.atlassian.net/browse/';
+my ($blue, $gray, $reset) = -t STDOUT ? ("\e[34m", "\e[90m", "\e[0m") : ('', '', '');
+
+open(my $git, '-|', 'git', 'branch', '-vv', '--sort=committerdate', @ARGV)
+    or die "Cannot run git: $!\n";
+
+my %age;
+open(my $refs, '-|', 'git', 'for-each-ref', '--format=%(refname:short)%09%(committerdate:relative)', 'refs/heads')
+    or die "Cannot run git: $!\n";
+while (<$refs>) {
+    chomp;
+    my ($ref, $date) = split /\t/, $_, 2;
+    $age{$ref} = $date;
+}
+close($refs);
+
+my @rows;
+my $width = 0;
+my $agewidth = 0;
+while (my $line = <$git>) {
+    next if $line =~ /^..MDL-\S+-MOODLE_[0-9]+_STABLE /;
+    if ($line =~ /^(..)(\S+)\s+([0-9a-f]+)\s+(.*)$/) {
+        my $date = $age{$2} // '';
+        push @rows, [$1, $2, $date, $4];
+        $width = length $2 if length $2 > $width;
+        $agewidth = length $date if length $date > $agewidth;
+    } else {
+        push @rows, $line;
+    }
+}
+close($git);
+
+for my $row (@rows) {
+    if (!ref $row) {
+        print $row;
+        next;
+    }
+    my ($marker, $name, $date, $rest) = @$row;
+    my $upstream = '';
+    if ($rest =~ s/^\[([^\/\]:]+)\/([^:\]]+)([^\]]*)\]\s*//) {
+        my ($remote, $branch, $status) = ($1, $2, $3);
+        $upstream = '[' . ($branch eq $name ? $remote : "$remote/$branch") . "$status]";
+    } elsif ($rest =~ s/^(\[[^\]]*\])\s*//) {
+        $upstream = $1;
+    }
+    $rest = substr($rest, 0, $msgwidth - 3) . '...' if length $rest > $msgwidth;
+    my $msg = $rest;
+    if ($upstream) {
+        my $gap = $msgwidth - length($rest) + 4;
+        $msg .= join '', map { $_ && $_ < $gap - 1 && (length($rest) + $_) % 2 == 1 ? "$gray.$reset" : ' ' } 0 .. $gap - 1;
+    }
+    print $marker . $name . (' ' x ($width - length $name)) . " "
+        . $date . (' ' x ($agewidth - length $date)) . " " . $msg . $upstream . "\n";
+    if ($name =~ /(MDL-\d+)/) {
+        print ' ' x (length($marker) + $width + 1 + $agewidth + 1), "$blue$tracker$1$reset\n";
+    }
+}
