@@ -3,3 +3,5 @@ For Moodle PHPUnit in Docker, after a code or version change run `php public/adm
 Always look for a running Docker container for the project (e.g. `docker ps`) and run PHPUnit and Behat tests inside it, rather than on the host.
 
 Always run PHP CLI scripts (phpunit, behat, admin/cli/*.php, ad-hoc scripts) inside the Docker container as the web server user (e.g. `docker exec -u www-data ...`), never as root. Root-run CLIs create root-owned files in dataroot/cache that PHP-FPM then cannot delete or overwrite.
+
+When mentioning GitHub issues or pull requests, always use full URLs (e.g. https://github.com/catalyst/moodle-auth_outage/pull/430), never bare #123 numbers, so links never resolve to the wrong repository.
