@@ -1,0 +1,131 @@
+#!/usr/bin/perl
+#
+# Pushes a feature branch (off main) to your fork and records the
+# repository, branch and diff url on the MDL Jira issue. Like git backport
+# but without any cherry-picking onto stable branches.
+
+use strict;
+use JSON::PP;
+
+if (@ARGV && $ARGV[0] =~ /^(-h|--help)$/) {
+    print "mdl-push [name-of-feature-branch]   (defaults to the current branch, must start with MDL-nnnn)\n";
+    exit;
+}
+
+my $feature = shift @ARGV;
+if (!$feature) {
+    $feature = `git rev-parse --abbrev-ref HEAD`;
+    chomp $feature;
+}
+
+my $githubrepo = `git config --get user.github`;
+chomp $githubrepo;
+die "git config user.github is not set\n" unless $githubrepo;
+
+# Remotes: upstream to diff against, fork to push to (override via env)
+my $upstream = $ENV{BACKPORT_UPSTREAM} || "upstream";
+my $fork     = $ENV{BACKPORT_FORK}     || "origin";
+
+# Jira: auth via ~/.netrc (machine moodle.atlassian.net login EMAIL password API_TOKEN)
+my $jira = $ENV{BACKPORT_JIRA} || "https://moodle.atlassian.net";
+my ($issue) = $feature =~ /^(MDL-\d+)/i;
+$issue = uc $issue if $issue;
+
+sub jira_curl {
+    my ($method, $path, $body) = @_;
+    my @cmd = ('curl', '-sS', '-n', '-X', $method, '-H', 'Content-Type: application/json',
+               '-w', "\n%{http_code}", "$jira$path");
+    push @cmd, '-d', $body if defined $body;
+    open(my $fh, '-|', @cmd) or return (0, '');
+    local $/; my $out = <$fh>; close $fh;
+    $out =~ s/\n(\d+)\z// or return (0, $out);
+    return ($1, $out);
+}
+
+# Lowercase and collapse whitespace (Jira names can contain double spaces)
+sub norm { my $n = lc shift; $n =~ s/\s+/ /g; return $n; }
+
+sub update_jira {
+    my %u = @_;
+    return unless $issue && %u;
+    my ($code, $out) = jira_curl('GET', '/rest/api/2/field');
+    if ($code != 200) { print "Jira: field lookup failed (HTTP $code), skipping update\n"; return; }
+    my %id = map { (norm($_->{name}) => $_->{id}) } @{ decode_json($out) };
+    my (%fields, $listed);
+    foreach my $name (keys %u) {
+        my $fid = $id{norm($name)};
+        if (!$fid) {
+            print "Jira: no custom field named '$name', skipping it\n";
+            print "Jira: available pull fields: " . join(', ', sort grep { /pull|repo|branch/ } keys %id) . "\n" unless $listed++;
+            next;
+        }
+        $fields{$fid} = $u{$name};
+    }
+    return unless %fields;
+
+    # Compare against current values so we can report what actually changed
+    ($code, $out) = jira_curl('GET', "/rest/api/2/issue/$issue?fields=" . join(',', keys %fields));
+    my $current = $code == 200 ? (decode_json($out)->{fields} || {}) : {};
+    my (%changed, @report);
+    foreach my $name (sort keys %u) {
+        my $fid = $id{norm($name)} or next;
+        my $old = $current->{$fid};
+        if (defined $old && $old eq $u{$name}) {
+            push @report, "  unchanged: $name = $u{$name}";
+        } else {
+            $changed{$fid} = $u{$name};
+            push @report, "  " . (defined $old && length $old ? "updated:   " : "set:       ") . "$name = $u{$name}"
+                        . (defined $old && length $old ? " (was: $old)" : "");
+        }
+    }
+
+    if (%changed) {
+        ($code, $out) = jira_curl('PUT', "/rest/api/2/issue/$issue", encode_json({ fields => \%changed }));
+        if ($code != 204) {
+            print "Jira: update of $issue failed (HTTP $code): $out\n";
+            return;
+        }
+    }
+    print "\nJira $issue ($jira/browse/$issue):\n" . join("\n", @report) . "\n";
+}
+
+# Adding an existing label is a no-op in Jira, so this is safe to repeat
+sub add_label {
+    my $label = shift;
+    return unless $issue;
+    my ($code, $out) = jira_curl('PUT', "/rest/api/2/issue/$issue",
+        encode_json({ update => { labels => [ { add => $label } ] } }));
+    print $code == 204 ? "Jira $issue: label '$label' ensured\n"
+                       : "Jira: adding label '$label' to $issue failed (HTTP $code): $out\n";
+}
+
+print "Feature = $feature\n";
+system('git', 'rev-parse', '--verify', '--quiet', "refs/heads/$feature") == 0
+    or die "No local branch '$feature'\n";
+
+print "git fetch $upstream\n";
+system('git', 'fetch', $upstream) == 0 or die "fetch from $upstream failed\n";
+
+# Pin the base commit so the diff url stays exact after upstream moves on
+my $mainbase = `git merge-base $upstream/main $feature`;
+chomp $mainbase;
+$mainbase = `git rev-parse --short=8 $mainbase`;
+chomp $mainbase;
+die "Could not find a merge base with $upstream/main\n" unless $mainbase;
+
+print "git push -f $fork $feature\n";
+system('git', 'push', '-f', $fork, $feature) == 0 or die "push to $fork failed\n";
+
+my $url = "https://github.com/moodle/moodle/compare/$mainbase...$githubrepo:$feature";
+print "\n\nDiff url $url\n\n";
+
+if ($issue) {
+    update_jira(
+        'Pull from Repository' => "https://github.com/$githubrepo/moodle",
+        'Pull main Branch'     => $feature,
+        'Pull main Diff URL'   => $url,
+    );
+    add_label('cime');
+} else {
+    print "Jira: branch name doesn't start with MDL-nnnn, skipping update\n";
+}
