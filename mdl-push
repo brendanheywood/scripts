@@ -86,7 +86,8 @@ sub update_jira {
             return;
         }
     }
-    print "\nJira $issue ($jira/browse/$issue):\n" . join("\n", @report) . "\n";
+    my ($blue, $reset) = -t STDOUT ? ("\e[94m", "\e[0m") : ('', '');
+    print "\nJira $issue ($blue$jira/browse/$issue$reset):\n" . join("\n", @report) . "\n";
 }
 
 # Adding an existing label is a no-op in Jira, so this is safe to repeat
