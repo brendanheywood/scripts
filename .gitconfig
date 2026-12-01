@@ -28,6 +28,9 @@
 
 	branch-prune-remote = remote prune origin
 
+    # Squash HEAD into the previous commit, keeping the previous message, no prompt
+    squash-fix = !git reset --soft HEAD~1 && git commit --amend --no-edit
+
 	branch-delete-merged = !"git branch --merged | grep -vE 'main|master|STABLE|\\*' | xargs -n 1 git branch -d"
 
     commit-resetdate = commit --amend --reset-author --no-edit
