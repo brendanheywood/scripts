@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Clone one day of Chrome history into a standalone SQLite db and
+summarise it as timesheet blocks.
+
+Usage: chrome-timesheet [-d YYYY-MM-DD] [-p PROFILE_DIR] [-o OUT.db]
+"""
+import argparse, os, re, shutil, sqlite3, tempfile, textwrap
+from collections import Counter
+from datetime import datetime, timedelta
+from urllib.parse import urlparse, parse_qs
+
+DAY_START = 6  # work day runs 6am to 6am
+CAP_MIN = 10  # a single visit counts for at most this many minutes
+WINDOW_MIN = 60  # time on the same task within this window of its first visit is summed into one row
+IGNORE = ('mail.google.com', 'youtube.com')  # matched as domain suffix
+
+
+def wr_number(url, title):
+    u = urlparse(url)
+    if 'wrms' in u.netloc:
+        q = parse_qs(u.query).get('request_id')
+        if q and q[0].isdigit():
+            return int(q[0])
+    m = re.match(r'WR #(\d+)', title or '')
+    return int(m.group(1)) if m else None
+
+JIRA_HOSTS = ('moodle.atlassian.net', 'tracker.moodle.org')
+CHAT_HOSTS = ('chat.catalyst-au.net',)  # room names hint at client / WR / issue
+MDL_KEY = re.compile(r'\b(MDL-\d+)\b')
+
+
+def jira_key(url, title):
+    u = urlparse(url)
+    m = MDL_KEY.search(u.path + '?' + u.query) or MDL_KEY.search(title or '')
+    return m.group(1) if m else None
+
+
+def chat_room(url, title):
+    u = urlparse(url)
+    if u.netloc not in CHAT_HOSTS:
+        return None
+    m = re.match(r'/room/([^/?]+)', u.fragment)
+    if not m:
+        return None
+    room = m.group(1)
+    if room.startswith('!'):  # opaque id, the title is friendlier
+        room = (title or room).split('|')[-1].strip() or room
+    return room
+
+
+GH_RESERVED = {'notifications', 'settings', 'orgs', 'search', 'pulls', 'issues', 'dashboard',
+               'login', 'logout', 'sessions', 'explore', 'marketplace', 'new', 'users',
+               'topics', 'trending', 'sponsors', 'codespaces', 'features', 'about', 'apps'}
+
+
+def github_repo(url):
+    u = urlparse(url)
+    if u.netloc != 'github.com':
+        return None
+    parts = [x for x in u.path.split('/') if x]
+    if len(parts) < 2 or parts[0] in GH_RESERVED:
+        return None
+    return f'{parts[0]}/{parts[1]}'
+
+
+def is_ref(url):
+    d = urlparse(url).netloc
+    return 'wrms' in d or d in JIRA_HOSTS or d in CHAT_HOSTS
+
+
+def duration(tm):
+    try:
+        a, b = (int(x[:2]) * 60 + int(x[3:5]) for x in tm.split('-'))
+    except ValueError:
+        return ''
+    h, m = divmod((b - a) % 1440, 60)
+    return f'{h}:{m:02d}'
+
+
+def print_table(headers, rows, wrap=0):
+    """Print rows; if wrap, the last column is word-wrapped to that many chars."""
+    if wrap:
+        rows = [list(r[:-1]) + [textwrap.wrap(str(r[-1]), wrap, subsequent_indent=str(r[-1])[:len(str(r[-1])) - len(str(r[-1]).lstrip())]) or [''] ] for r in rows]
+    else:
+        rows = [list(r[:-1]) + [[str(r[-1])]] for r in rows]
+    widths = [max(len(str(r[i])) for r in [headers] + rows) for i in range(len(headers) - 1)]
+    widths.append(max(len(l) for r in rows for l in r[-1]) if rows else 0)
+    widths[-1] = max(widths[-1], len(headers[-1]))
+
+    def line(cells):
+        return '  '.join(str(c).ljust(w) for c, w in zip(cells, widths)).rstrip()
+    print(line(headers))
+    print(line(['-' * w for w in widths]))
+    for r in rows:
+        for i, l in enumerate(r[-1]):
+            print(line([c if i == 0 else '' for c in r[:-1]] + [l]))
+
+
+EPOCH_DELTA_US = 11644473600 * 1000000  # Chrome epoch (1601) -> Unix (1970)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('-d', '--date', default=(datetime.now() - timedelta(hours=DAY_START)).strftime('%Y-%m-%d'),
+                    help='work day (runs DAY_START:00 to DAY_START:00 next day)')
+    ap.add_argument('-p', '--profile', default=os.path.expanduser('~/.config/google-chrome/Default'))
+    ap.add_argument('-o', '--out')
+    a = ap.parse_args()
+
+    day = datetime.strptime(a.date, '%Y-%m-%d') + timedelta(hours=DAY_START)
+    start = int(day.timestamp() * 1e6) + EPOCH_DELTA_US
+    end = int((day + timedelta(days=1)).timestamp() * 1e6) + EPOCH_DELTA_US
+    out = a.out or os.path.expanduser(f'~/chrome-history-{a.date}.db')
+
+    # Chrome locks the live db, so work on a copy (incl. WAL if present)
+    tmp = tempfile.mkdtemp()
+    try:
+        src = os.path.join(a.profile, 'History')
+        shutil.copy2(src, tmp)
+        for ext in ('-wal', '-shm'):
+            if os.path.exists(src + ext):
+                shutil.copy2(src + ext, tmp)
+        if os.path.exists(out):
+            os.remove(out)
+        db = sqlite3.connect(out)
+        db.execute('ATTACH ? AS h', (os.path.join(tmp, 'History'),))
+        db.execute('''CREATE TABLE visits (
+            visit_id INTEGER PRIMARY KEY, visit_time TEXT,
+            url TEXT, domain TEXT, title TEXT, duration_s REAL, transition INTEGER, wr INTEGER, jira TEXT)''')
+        rows = db.execute('''
+            SELECT v.id, v.visit_time, u.url, u.title, v.visit_duration, v.transition & 255
+            FROM h.visits v JOIN h.urls u ON u.id = v.url
+            WHERE v.visit_time >= ? AND v.visit_time < ? ORDER BY v.visit_time''',
+            (start, end)).fetchall()
+        kept = 0
+        for vid, vt, url, title, dur, tr in rows:
+            domain = urlparse(url).netloc
+            if any(domain == d or domain.endswith('.' + d) for d in IGNORE):
+                continue
+            kept += 1
+            t = datetime.fromtimestamp((vt - EPOCH_DELTA_US) / 1e6)
+            db.execute('INSERT INTO visits VALUES (?,?,?,?,?,?,?,?,?)',
+                       (vid, t.strftime('%Y-%m-%d %H:%M:%S'), url,
+                        domain, title, dur / 1e6, tr, wr_number(url, title), jira_key(url, title)))
+        db.commit()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print(f'{kept} visits ({len(rows) - kept} gmail/youtube ignored) on {a.date} -> {out}\n')
+
+    def similar(a, b):
+        # cosine similarity of two domain counters
+        dot = sum(a[k] * b[k] for k in a)
+        na = sum(v * v for v in a.values()) ** .5
+        nb = sum(v * v for v in b.values()) ** .5
+        return dot / (na * nb) if na and nb else 0
+
+    visits = []
+    wr_titles = {}
+    for vt, url, domain, title, wr, jira, dur in db.execute(
+            'SELECT visit_time, url, domain, title, wr, jira, duration_s FROM visits ORDER BY visit_time'):
+        t = (datetime.strptime(vt, '%Y-%m-%d %H:%M:%S') - day).total_seconds() / 60
+        visits.append((t, url, domain, title, wr, jira, dur))
+        if wr and title and title.startswith('WR #'):
+            wr_titles[wr] = title
+
+    # Each visit holds the focus from its start for its duration (capped), but never
+    # past the next visit. Time is then summed per task (WR / repo / room / other),
+    # so tasks interleaved within WINDOW_MIN become one row each with a cumulative total.
+    blocks = []
+    open_blocks = {}
+    jira_titles = {}
+    for n, (t, url, domain, title, wr, jira, dur) in enumerate(visits):
+        nxt = visits[n + 1][0] if n + 1 < len(visits) else t + CAP_MIN
+        end = min(t + min(dur / 60, CAP_MIN), nxt)
+        room = chat_room(url, title)
+        repo = github_repo(url)
+        if wr:
+            kind, key = 'wr', wr
+        elif jira:
+            kind, key = 'jira', jira
+            if title and jira in title:
+                jira_titles.setdefault(jira, title)
+        elif repo:
+            kind, key = 'gh', repo
+        elif room and dur > 60:
+            kind, key = 'chat', room
+        else:
+            kind, key = 'other', None
+        b = open_blocks.get((kind, key))
+        if b and t - b['start'] <= WINDOW_MIN:
+            b['end'] = max(b['end'], end)
+            b['spent'] += end - t
+        else:
+            b = dict(kind=kind, key=key, start=t, end=end, spent=end - t, doms=Counter(), titles=Counter())
+            blocks.append(b)
+            open_blocks[(kind, key)] = b
+        if kind == 'other':
+            b['doms'][domain] += 1
+            if title:
+                b['titles'][title] += 1
+
+    def wr_line(w):
+        t = re.sub(r'^WR #\d+\s*-?\s*', '', wr_titles.get(w, ''))
+        return f'WR-{w}: {t}'.rstrip(': ')
+
+    def hm(m):
+        return f'{(DAY_START * 60 + m) % 1440 // 60:02d}:{(DAY_START * 60 + m) % 60:02d}'
+
+    rows_out = []
+    for b in blocks:
+        if b['kind'] != 'wr' and round(b['spent']) < 1:
+            continue
+        lo = round(b['start'])
+        hi = max(round(b['end']), lo + 1)
+        tm = f'{hm(lo)}-{hm(hi)}'
+        wr = ''
+        if b['kind'] == 'wr':
+            wr, summary = str(b['key']), wr_line(b['key'])
+        elif b['kind'] == 'jira':
+            t = re.sub(r'^\[[^\]]+\]\s*|\s+-\s+Moodle Tracker$', '', jira_titles.get(b['key'], ''))
+            summary = f"{b['key']}: {t}".rstrip(': ')
+        elif b['kind'] == 'gh':
+            summary = 'github: ' + b['key']
+        elif b['kind'] == 'chat':
+            summary = 'chat: ' + b['key']
+        else:
+            summary = ', '.join(f'{d} ({n})' for d, n in b['doms'].most_common(3))
+            top = b['titles'].most_common(2)
+            if top:
+                summary += ' | ' + ' / '.join(t[:50] for t, _ in top)
+        mins = max(round(b['spent']), 1)
+        rows_out.append((tm, f'{mins // 60}:{mins % 60:02d}', wr, summary if wr else '   ' + summary))
+    print_table(['Time', 'Dur', 'WR', 'Summary'],
+                [list(r) for r in rows_out], wrap=100)
+    db.close()
+
+
+if __name__ == '__main__':
+    main()
