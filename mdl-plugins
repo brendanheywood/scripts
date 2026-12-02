@@ -63,7 +63,11 @@ for p in "${plugins[@]}"; do
     # Convert ssh/git remotes to a browsable https URL.
     url=$(sed -E 's#^(ssh://)?git@([^:/]+)[:/]#https://\2/#; s#^git://#https://#; s#\.git$##' <<< "$url")
     dirty=" "
-    [ -z "$(git -C "$p" status --porcelain 2>/dev/null)" ] || dirty="+"
+    if [ -n "$(git -C "$p" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+        dirty="+"
+    elif [ -n "$(git -C "$p" ls-files --others --exclude-standard 2>/dev/null | head -1)" ]; then
+        dirty="!"
+    fi
     rows+=("$dirty$sha"$'\t'"$p"$'\t'"$branch"$'\t'"$url")
     [ ${#p} -gt $pw ] && pw=${#p}
     [ ${#branch} -gt $bw ] && bw=${#branch}
@@ -73,6 +77,7 @@ for row in "${rows[@]}"; do
     IFS=$'\t' read -r sha p branch url <<< "$row"
     case "$sha" in
         +*) [ -t 1 ] && sha=$'\e[38;5;208m'"$sha"$'\e[0m' ;; # uncommitted changes
+        !*) [ -t 1 ] && sha=$'\e[31m'"$sha"$'\e[0m' ;; # only untracked files (red)
     esac
     pad=$(printf '%-*s' "$bw" "$branch")
     case "$branch" in
