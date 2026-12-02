@@ -1,0 +1,19 @@
+#!/bin/bash
+# Recover the USB dock when its xHCI controller dies ("HC died; cleaning up")
+# by unbinding and rebinding the controller. Usage: fix-laptop-dock [pci-address]
+
+set -eu
+
+# Use the given address, else the most recent controller the kernel reported dead.
+addr="${1:-}"
+if [ -z "$addr" ]; then
+    addr=$(sudo dmesg | grep -oE 'xhci_hcd [0-9a-f:.]+: xHC?I? host controller not responding, assume dead' | tail -1 | grep -oE '[0-9a-f]{4}:[0-9a-f:.]+' || true)
+fi
+addr="${addr:-0000:66:00.4}"
+
+echo "Rebinding xHCI controller $addr"
+echo "$addr" | sudo tee /sys/bus/pci/drivers/xhci_hcd/unbind >/dev/null
+sleep 2
+echo "$addr" | sudo tee /sys/bus/pci/drivers/xhci_hcd/bind >/dev/null
+sleep 2
+lsusb -t
