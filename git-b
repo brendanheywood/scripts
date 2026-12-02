@@ -52,12 +52,98 @@ while (my $line = <$git>) {
 }
 close($git);
 
+# Arrange branches as a tree: the parent is the closest branch it was forked from,
+# i.e. the one whose merge-base with the branch is most recent (ties prefer
+# stable/main-like names). Branches contained in this branch can't be its parent.
+my @refrows = grep { ref $_ } @rows;
+my %idx;
+$idx{$refrows[$_][1]} = $_ for 0 .. $#refrows;
+my %tip;
+open(my $tips, '-|', 'git', 'for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads')
+    or die "Cannot run git: $!\n";
+while (<$tips>) {
+    chomp;
+    my ($oid, $b) = split ' ', $_, 2;
+    $tip{$b} = $oid;
+}
+close($tips);
+my %ctime;
+my $when = sub {
+    my $oid = shift;
+    $ctime{$oid} //= do { chomp(my $t = `git show -s --format=%ct $oid`); $t };
+};
+my %parent;
+my %mbase;
+for my $b (map { $_->[1] } @refrows) {
+    my @best;
+    for my $c (map { $_->[1] } @refrows) {
+        next if $c eq $b || $tip{$c} eq $tip{$b};
+        my $pair = join ' ', sort $b, $c;
+        my $m = $mbase{$pair} //= do { chomp(my $x = `git merge-base $b $c 2>/dev/null`); $x };
+        next if !$m || $m eq $tip{$b};
+        my $anc = $m eq $tip{$c};
+        my $rank = $c =~ /^(main|master|MOODLE_\d+_STABLE)$/ ? 1 : 0;
+        next if !$anc && !$rank;
+        my $up = $c;
+        $up = $parent{$up} while defined $up && $up ne $b;
+        next if defined $up;
+        my @key = ($anc ? 1 : 0, $when->($m), $rank, -$idx{$c});
+        if (!@best || cmp_key(\@key, \@best)) {
+            @best = @key;
+            $parent{$b} = $c;
+        }
+    }
+}
+sub cmp_key {
+    my ($x, $y) = @_;
+    for (0 .. $#$x) {
+        return $x->[$_] > $y->[$_] ? 1 : 0 if $x->[$_] != $y->[$_];
+    }
+    return 0;
+}
+my %children;
+push @{ $children{ $parent{$_->[1]} // '' } }, $_ for @refrows;
+my @ordered = grep { !ref $_ } @rows;
+my %prefix;
+my %count;
+my $walk;
+$walk = sub {
+    my ($pname, $indent, $depth) = @_;
+    my @kids = @{ $children{$pname} // [] };
+    for my $i (0 .. $#kids) {
+        my $last = $i == $#kids;
+        my $k = $kids[$i];
+        if ($pname ne '') {
+            chomp(my $n = `git rev-list --count $pname..$k->[1]`);
+            $count{$k->[1]} = "$n ";
+        }
+        $prefix{$k->[1]} = $depth ? $indent . ($last ? '`- ' : '|- ') : '';
+        push @ordered, $k;
+        $walk->($k->[1], $depth ? $indent . ($last ? '   ' : '|  ') : '', $depth + 1);
+    }
+};
+$walk->('', '', 0);
+@rows = @ordered;
+$width = 0;
+for my $row (@rows) {
+    next if !ref $row;
+    my $l = length(($prefix{$row->[1]} // '') . ($count{$row->[1]} // '')) + length $row->[1];
+    $width = $l if $l > $width;
+}
+
 for my $row (@rows) {
     if (!ref $row) {
         print $row;
         next;
     }
     my ($marker, $name, $date, $rest, $sha) = @$row;
+    my $tree = $prefix{$name} // '';
+    my $treelen = length($tree) + length($count{$name} // '');
+    # Draw with box characters (as raw UTF-8 bytes, so column widths stay ASCII based).
+    $tree =~ s/\|-/\xe2\x94\x9c\xe2\x94\x80/g;
+    $tree =~ s/`-/\xe2\x94\x94\xe2\x94\x80/g;
+    $tree =~ s/\|/\xe2\x94\x82/g;
+    $tree .= $count{$name} // '';
     my $upstream = '';
     my $other = 0;
     if ($rest =~ s/^\[([^\/\]:]+)\/([^:\]]+)([^\]]*)\]\s*//) {
@@ -75,9 +161,9 @@ for my $row (@rows) {
     }
     my $color = !$on_origin{$name} ? $orange : ($theirs{$name} || $other) ? $magenta : $marker =~ /\*/ ? $green : '';
     my $reset_name = $color ? $reset : '';
-    print $color . $marker . $name . $reset_name . (' ' x ($width - length $name)) . " "
-        . "$sha " . $date . (' ' x ($agewidth - length $date)) . " " . $msg . $upstream . "\n";
+    print $color . $marker . $tree . $name . $reset_name . (' ' x ($width - $treelen - length $name)) . " "
+        . "$sha " . $date . (' ' x ($agewidth - length $date)) . "  " . $msg . $upstream . "\n";
     if ($name =~ /(MDL-\d+)/) {
-        print ' ' x (length($marker) + $width + 1 + length($sha) + 1 + $agewidth + 1), "$blue$tracker$1$reset\n";
+        print ' ' x (length($marker) + $width + 1 + length($sha) + 1 + $agewidth + 2), "$blue$tracker$1$reset\n";
     }
 }
