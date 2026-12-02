@@ -1,42 +1,32 @@
 #!/bin/bash
-# List 3rd party Moodle plugins (nested git checkouts) in the current Moodle
-# codebase, like `git submodule status`, and add them to .git/info/exclude.
+# List 3rd party Moodle plugins (nested git checkouts) listed in
+# .git/info/exclude, like `git submodule status`.
 #
-# Usage: mdl-plugins [-n|--dry-run] [-l|--list] [dir]
-#   -n  show what would be added to .git/info/exclude without writing
-#   -l  only list, never touch .git/info/exclude
+# Usage: mdl-plugins [dir]
 set -euo pipefail
 
-mode=update
 while [ $# -gt 0 ]; do
     case "$1" in
-        -n|--dry-run) mode=dry ;;
-        -l|--list) mode=list ;;
-        -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) dir="$1" ;;
     esac
     shift
 done
 
 root=$(git -C "${dir:-.}" rev-parse --show-toplevel)
-cd "$root"
+cd "$root" >/dev/null
 exclude=$(git rev-parse --git-path info/exclude)
-mkdir -p "$(dirname "$exclude")"
-touch "$exclude"
 
-start="# mdl-plugins start (managed, do not edit)"
-end="# mdl-plugins end"
-
-# Nested repos (.git dir or file) in the Moodle code dir, skipping dependency
-# dirs and repos nested inside another plugin.
-base=.
-[ -d public ] && base=public
-mapfile -t plugins < <(
-    find "$base" -mindepth 2 -maxdepth 6 \( -name node_modules -o -name vendor \) -prune -o \
-        -name .git -print 2>/dev/null |
-        sed 's#^\./##; s#/\.git$##' | sort |
-        awk '{ for (i in seen) if (index($0, i "/") == 1) next; seen[$0]=1; print }'
-)
+# Excluded directories that are themselves git repos.
+plugins=()
+if [ -f "$exclude" ]; then
+    while IFS= read -r line; do
+        p=${line#/}
+        p=${p%/}
+        case "$p" in ""|\#*|*[\*\?\[\!]*) continue ;; esac
+        [ -e "$p/.git" ] && [[ ! " ${plugins[*]-} " == *" $p "* ]] && plugins+=("$p")
+    done < "$exclude"
+fi
 
 # Nothing found: if we're inside a nested repo that a parent repo excludes
 # (i.e. we are ourselves a plugin), run on the parent Moodle repo instead.
@@ -45,16 +35,20 @@ if [ ${#plugins[@]} -eq 0 ]; then
     if [ -n "$parent" ] && [ "$parent" != "$root" ] &&
         git -C "$parent" check-ignore -q "$root" 2>/dev/null; then
         echo "Inside excluded nested repo of $parent, running there" >&2
-        args=()
-        [ "$mode" = dry ] && args=(-n)
-        [ "$mode" = list ] && args=(-l)
-        exec "$0" "${args[@]}" "$parent"
+        exec "$0" "$parent"
     fi
 fi
 
-rows=()
+# Cheap pre-pass for column widths so rows can be printed as they are computed.
 pw=0
 bw=0
+for p in "${plugins[@]}"; do
+    [ -n "$p" ] || continue
+    branch=$(git -C "$p" symbolic-ref --short -q HEAD 2>/dev/null || echo "(detached)")
+    [ ${#p} -gt $pw ] && pw=${#p}
+    [ ${#branch} -gt $bw ] && bw=${#branch}
+done
+
 for p in "${plugins[@]}"; do
     [ -n "$p" ] || continue
     sha=$(git -C "$p" rev-parse --short=8 HEAD 2>/dev/null || echo "--------")
@@ -68,13 +62,7 @@ for p in "${plugins[@]}"; do
     elif [ -n "$(git -C "$p" ls-files --others --exclude-standard 2>/dev/null | head -1)" ]; then
         dirty="!"
     fi
-    rows+=("$dirty$sha"$'\t'"$p"$'\t'"$branch"$'\t'"$url")
-    [ ${#p} -gt $pw ] && pw=${#p}
-    [ ${#branch} -gt $bw ] && bw=${#branch}
-done
-
-for row in "${rows[@]}"; do
-    IFS=$'\t' read -r sha p branch url <<< "$row"
+    sha="$dirty$sha"
     case "$sha" in
         +*) [ -t 1 ] && sha=$'\e[38;5;208m'"$sha"$'\e[0m' ;; # uncommitted changes
         !*) [ -t 1 ] && sha=$'\e[31m'"$sha"$'\e[0m' ;; # only untracked files (red)
@@ -86,23 +74,3 @@ for row in "${rows[@]}"; do
     esac
     printf '%s %-*s %s %s\n' "$sha" "$pw" "$p" "$pad" "$url"
 done
-
-[ "$mode" = list ] && exit 0
-
-block=$(printf '%s\n' "$start"; for p in "${plugins[@]}"; do [ -n "$p" ] && echo "$p/"; done; printf '%s\n' "$end")
-
-if [ "$mode" = dry ]; then
-    echo
-    echo "Would write to $exclude:"
-    echo "$block"
-    exit 0
-fi
-
-# Replace any previous managed block, keep the rest of the file as is.
-tmp=$(mktemp)
-awk -v s="$start" -v e="$end" '$0==s{skip=1} !skip{print} $0==e{skip=0}' "$exclude" > "$tmp"
-echo "$block" >> "$tmp"
-cat "$tmp" > "$exclude"
-rm -f "$tmp"
-echo
-echo "Updated $exclude (${#plugins[@]} plugins)"
