@@ -38,6 +38,20 @@ mapfile -t plugins < <(
         awk '{ for (i in seen) if (index($0, i "/") == 1) next; seen[$0]=1; print }'
 )
 
+# Nothing found: if we're inside a nested repo that a parent repo excludes
+# (i.e. we are ourselves a plugin), run on the parent Moodle repo instead.
+if [ ${#plugins[@]} -eq 0 ]; then
+    parent=$(git -C "$root/.." rev-parse --show-toplevel 2>/dev/null || true)
+    if [ -n "$parent" ] && [ "$parent" != "$root" ] &&
+        git -C "$parent" check-ignore -q "$root" 2>/dev/null; then
+        echo "Inside excluded nested repo of $parent, running there" >&2
+        args=()
+        [ "$mode" = dry ] && args=(-n)
+        [ "$mode" = list ] && args=(-l)
+        exec "$0" "${args[@]}" "$parent"
+    fi
+fi
+
 rows=()
 pw=0
 bw=0
