@@ -5,3 +5,5 @@ Always look for a running Docker container for the project (e.g. `docker ps`) an
 Always run PHP CLI scripts (phpunit, behat, admin/cli/*.php, ad-hoc scripts) inside the Docker container as the web server user (e.g. `docker exec -u www-data ...`), never as root. Root-run CLIs create root-owned files in dataroot/cache that PHP-FPM then cannot delete or overwrite.
 
 When mentioning GitHub issues or pull requests, always use full URLs (e.g. https://github.com/catalyst/moodle-auth_outage/pull/430), never bare #123 numbers, so links never resolve to the wrong repository.
+
+Never run `php public/admin/tool/phpunit/cli/util.php --buildcomponentconfigs`. It litters every plugin repo with untracked `phpunit.xml` and `tests/phpunit.xml` files. Run tests with the root `phpunit.xml` instead, e.g. `vendor/bin/phpunit path/to/tests/foo_test.php`.
