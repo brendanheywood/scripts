@@ -131,6 +131,16 @@ for my $row (@rows) {
     $width = $l if $l > $width;
 }
 
+# Shrink the message column to the longest message shown.
+my $longest = 0;
+for my $row (grep { ref $_ } @rows) {
+    my $r = $row->[3];
+    $r =~ s/^\[[^\]]*\]\s*//;
+    my $l = length $r;
+    $longest = $l if $l > $longest;
+}
+$msgwidth = $longest if $longest < $msgwidth;
+
 for my $row (@rows) {
     if (!ref $row) {
         print $row;
@@ -153,6 +163,7 @@ for my $row (@rows) {
     } elsif ($rest =~ s/^(\[[^\]]*\])\s*//) {
         $upstream = $1;
     }
+    $upstream = "$orange" . '[not pushed]' . $reset if !$upstream && !$on_origin{$name};
     $rest = substr($rest, 0, $msgwidth - 3) . '...' if length $rest > $msgwidth;
     my $msg = $rest;
     if ($upstream) {
