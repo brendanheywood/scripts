@@ -67,19 +67,38 @@ while (<$tips>) {
     $tip{$b} = $oid;
 }
 close($tips);
-my %ctime;
+# Results keyed by commit ids never change, so cache them between runs.
+chomp(my $gitdir = `git rev-parse --git-dir`);
+my $cachefile = "$gitdir/git-b-cache";
+my %cache;
+if (open(my $in, '<', $cachefile)) {
+    while (<$in>) {
+        chomp;
+        my ($k, $v) = split /\t/, $_, 2;
+        $cache{$k} = $v // '';
+    }
+    close($in);
+}
+my @newcache;
+my $cached = sub {
+    my ($key, $cmd) = @_;
+    return $cache{$key} if exists $cache{$key};
+    chomp(my $v = `$cmd`);
+    $cache{$key} = $v;
+    push @newcache, "$key\t$v\n";
+    return $v;
+};
 my $when = sub {
     my $oid = shift;
-    $ctime{$oid} //= do { chomp(my $t = `git show -s --format=%ct $oid`); $t };
+    $cached->("ct $oid", "git show -s --format=%ct $oid");
 };
 my %parent;
-my %mbase;
 for my $b (map { $_->[1] } @refrows) {
     my @best;
     for my $c (map { $_->[1] } @refrows) {
         next if $c eq $b || $tip{$c} eq $tip{$b};
-        my $pair = join ' ', sort $b, $c;
-        my $m = $mbase{$pair} //= do { chomp(my $x = `git merge-base $b $c 2>/dev/null`); $x };
+        my ($x, $y) = sort $tip{$b}, $tip{$c};
+        my $m = $cached->("mb $x $y", "git merge-base $x $y 2>/dev/null");
         next if !$m || $m eq $tip{$b};
         my $anc = $m eq $tip{$c};
         my $rank = $c =~ /^(main|master|MOODLE_\d+_STABLE)$/ ? 1 : 0;
@@ -115,7 +134,7 @@ $walk = sub {
         my $last = $i == $#kids;
         my $k = $kids[$i];
         if ($pname ne '') {
-            chomp(my $n = `git rev-list --count $pname..$k->[1]`);
+            my $n = $cached->("cnt $tip{$pname} $tip{$k->[1]}", "git rev-list --count $tip{$pname}..$tip{$k->[1]}");
             $count{$k->[1]} = "$n ";
         }
         $prefix{$k->[1]} = $depth ? $indent . ($last ? '`- ' : '|- ') : '';
@@ -131,6 +150,10 @@ for my $row (@rows) {
     next if !ref $row;
     my $l = length(($prefix{$row->[1]} // '') . ($count{$row->[1]} // '')) + length $row->[1];
     $width = $l if $l > $width;
+}
+if (@newcache && open(my $out, '>>', $cachefile)) {
+    print $out @newcache;
+    close($out);
 }
 
 # Shrink the message column to the longest message shown.
