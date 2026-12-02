@@ -2,7 +2,7 @@
 # List branches like `git branch -vv`, sorted by commit date, with:
 #  - MDL backport branches (MDL-xxx-name-MOODLE_nnn_STABLE) hidden
 #  - the name column shrunk to fit what is shown
-#  - the age of the last commit
+#  - the short hash and age of the last commit
 #  - a tracker link on its own line, aligned with the third column
 use strict;
 use warnings;
@@ -43,7 +43,7 @@ while (my $line = <$git>) {
     next if $line =~ /^..MDL-\S+-MOODLE_[0-9]+_STABLE /;
     if ($line =~ /^(..)(\S+)\s+([0-9a-f]+)\s+(.*)$/) {
         my $date = $age{$2} // '';
-        push @rows, [$1, $2, $date, $4];
+        push @rows, [$1, $2, $date, $4, $3];
         $width = length $2 if length $2 > $width;
         $agewidth = length $date if length $date > $agewidth;
     } else {
@@ -57,7 +57,7 @@ for my $row (@rows) {
         print $row;
         next;
     }
-    my ($marker, $name, $date, $rest) = @$row;
+    my ($marker, $name, $date, $rest, $sha) = @$row;
     my $upstream = '';
     my $other = 0;
     if ($rest =~ s/^\[([^\/\]:]+)\/([^:\]]+)([^\]]*)\]\s*//) {
@@ -76,8 +76,8 @@ for my $row (@rows) {
     my $color = !$on_origin{$name} ? $orange : ($theirs{$name} || $other) ? $magenta : $marker =~ /\*/ ? $green : '';
     my $reset_name = $color ? $reset : '';
     print $color . $marker . $name . $reset_name . (' ' x ($width - length $name)) . " "
-        . $date . (' ' x ($agewidth - length $date)) . " " . $msg . $upstream . "\n";
+        . "$sha " . $date . (' ' x ($agewidth - length $date)) . " " . $msg . $upstream . "\n";
     if ($name =~ /(MDL-\d+)/) {
-        print ' ' x (length($marker) + $width + 1 + $agewidth + 1), "$blue$tracker$1$reset\n";
+        print ' ' x (length($marker) + $width + 1 + length($sha) + 1 + $agewidth + 1), "$blue$tracker$1$reset\n";
     }
 }
