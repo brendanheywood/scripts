@@ -106,6 +106,7 @@ push @{ $children{ $parent{$_->[1]} // '' } }, $_ for @refrows;
 my @ordered = grep { !ref $_ } @rows;
 my %prefix;
 my %count;
+my %cont;
 my $walk;
 $walk = sub {
     my ($pname, $indent, $depth) = @_;
@@ -118,6 +119,7 @@ $walk = sub {
             $count{$k->[1]} = "$n ";
         }
         $prefix{$k->[1]} = $depth ? $indent . ($last ? '`- ' : '|- ') : '';
+        $cont{$k->[1]} = ($depth ? $indent . ($last ? '   ' : '|  ') : '') . (@{ $children{$k->[1]} // [] } ? '|  ' : '');
         push @ordered, $k;
         $walk->($k->[1], $depth ? $indent . ($last ? '   ' : '|  ') : '', $depth + 1);
     }
@@ -175,6 +177,10 @@ for my $row (@rows) {
     print $color . $marker . $tree . $name . $reset_name . (' ' x ($width - $treelen - length $name)) . " "
         . "$sha " . $date . (' ' x ($agewidth - length $date)) . "  " . $msg . $upstream . "\n";
     if ($name =~ /(MDL-\d+)/) {
-        print ' ' x (length($marker) + $width + 1 + length($sha) + 1 + $agewidth + 2), "$blue$tracker$1$reset\n";
+        my $issue = $1;
+        my $c = $cont{$name} // '';
+        my $clen = length $c;
+        $c =~ s/\|/\xe2\x94\x82/g;
+        print ' ' x length($marker), $c, ' ' x ($width - $clen + 1 + length($sha) + 1 + $agewidth + 2), "$blue$tracker$issue$reset\n";
     }
 }
