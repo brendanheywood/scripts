@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Print a Moodle tracker URL for security issues updated since the last Moodle release.
+
+The release date is inferred from released versions in the MDL Jira project
+(credentials from ~/.netrc), falling back to https://moodledev.io/general/releases.
+Usage: mdl-security [--date YYYY-MM-DD]
+"""
+import json
+import netrc
+import os
+import re
+import sys
+import urllib.parse
+import urllib.request
+from datetime import date, datetime
+from base64 import b64encode
+
+HOST = "moodle.atlassian.net"
+
+
+def api(path, params=None):
+    auth = netrc.netrc().authenticators(HOST)
+    if not auth:
+        raise RuntimeError("no ~/.netrc entry for " + HOST)
+    token = b64encode(f"{auth[0]}:{auth[2]}".encode()).decode()
+    url = f"https://{HOST}/rest/api/3/{path}"
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(
+        url, headers={"Authorization": "Basic " + token, "Accept": "application/json"}
+    )
+    return json.load(urllib.request.urlopen(req, timeout=60))
+
+
+COLOUR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+SEVERITY = {  # name -> (label, ANSI colour)
+    "Serious security issue": ("Serious", "35"),
+    "Minor security issue": ("Minor", "31"),
+    "Could be a security issue": ("Maybe", "33"),
+}
+GREEN_STATUSES = {"closed", "tested", "waiting for testing"}
+
+
+def paint(text, code):
+    return f"\033[{code}m{text}\033[0m" if COLOUR else text
+
+
+def abbreviate(status):
+    status = re.sub(r"peer review", "PR", status, flags=re.I)
+    status = re.sub(r"integration review", "IR", status, flags=re.I)
+    status = re.sub(r"development in progress", "In dev", status, flags=re.I)
+    return re.sub(r"problem during testing", "Testing", status, flags=re.I)
+
+
+def list_issues(jql):
+    params = {"jql": jql, "fields": "summary,status,security", "maxResults": 100}
+    rows = []
+    while True:
+        data = api("search/jql", params)
+        for i in data["issues"]:
+            f = i["fields"]
+            sec = (f.get("security") or {}).get("name", "")
+            label, colour = SEVERITY.get(sec, (sec, "0"))
+            rows.append((i["key"], label, colour, f["status"]["name"], f["summary"].strip()))
+        token = data.get("nextPageToken")
+        if data.get("isLast", True) or not token:
+            break
+        params["nextPageToken"] = token
+    severity_rank = {name: n for n, name in enumerate(SEVERITY)}
+    status_rank = {"closed": 0, "tested": 1, "waiting for testing": 2}
+    sev_by_label = {label: name for name, (label, _) in SEVERITY.items()}
+    rows.sort(key=lambda r: (
+        severity_rank.get(sev_by_label.get(r[1], r[1]), len(SEVERITY)),
+        status_rank.get(r[3].lower(), 3),
+    ))
+    width = max((len(abbreviate(r[3])) for r in rows), default=0)
+    for key, label, colour, status, title in rows:
+        green = status.lower() in GREEN_STATUSES
+        status = abbreviate(status)
+        link = f"https://{HOST}/browse/{key}"
+        link = paint(link, "32") if green else link
+        status_cell = paint(status.ljust(width), "32") if green else status.ljust(width)
+        print(f"{link}  {paint(label.ljust(7), colour)}  {status_cell}  {title}")
+
+
+def from_tracker():
+    versions = api("project/MDL/versions")
+    today = date.today().isoformat()
+    real = [
+        v for v in versions
+        if v.get("releaseDate") and re.fullmatch(r"\d+(\.\d+)+", v["name"])
+    ]
+    past = [v["releaseDate"] for v in real if v.get("released") and v["releaseDate"] <= today]
+    if not past:
+        raise RuntimeError("no released versions found")
+    last = max(past)
+    future = [v["releaseDate"] for v in real if not v.get("released") and v["releaseDate"] > today]
+    nxt = min(future) if future else None
+
+    def names(d):
+        return sorted((v["name"] for v in real if v["releaseDate"] == d), key=lambda n: [int(x) for x in n.split(".")])
+
+    print(f"Last release: {last} ({', '.join(names(last))})", file=sys.stderr)
+    if nxt:
+        print(f"Next release: {nxt} ({', '.join(names(nxt))})", file=sys.stderr)
+    return last
+
+
+def from_moodledev():
+    req = urllib.request.Request(
+        "https://moodledev.io/general/releases", headers={"User-Agent": "mdl-security"}
+    )
+    html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace")
+    text = re.sub(r"<[^>]+>", " ", html)
+    today = date.today()
+    found = []
+    for m in re.finditer(r"\b(\d{1,2}) (January|February|March|April|May|June|July|August|September|October|November|December) (\d{4})\b", text):
+        d = datetime.strptime(m.group(0), "%d %B %Y").date()
+        if d <= today:
+            found.append(d)
+    if not found:
+        raise RuntimeError("no release dates found on moodledev.io")
+    return max(found).isoformat()
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--date":
+        since = sys.argv[2]
+    else:
+        try:
+            since = from_tracker()
+        except Exception as e:
+            print(f"Tracker lookup failed ({e}); using moodledev.io", file=sys.stderr)
+            since = from_moodledev()
+            print(f"Last release: {since}", file=sys.stderr)
+    jql = (
+        f'project = MDL AND level is not EMPTY AND status != Open AND (fixVersion is EMPTY OR fixVersion not in releasedVersions(MDL)) AND updated >= "{since}" '
+        "ORDER BY level DESC, updated DESC"
+    )
+    print(f"https://{HOST}/issues/?jql=" + urllib.parse.quote(jql, safe=""))
+    print()
+    try:
+        list_issues(jql)
+    except Exception as e:
+        print(f"Issue listing failed: {e}", file=sys.stderr)
+
+
+main()
