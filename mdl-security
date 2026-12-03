@@ -7,7 +7,10 @@ Usage: mdl-security [--date YYYY-MM-DD]
 """
 import json
 import netrc
+import html
 import os
+import shutil
+import subprocess
 import re
 import sys
 import urllib.parse
@@ -16,6 +19,14 @@ from datetime import date, datetime
 from base64 import b64encode
 
 HOST = "moodle.atlassian.net"
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # never forward credentials to another location
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
 
 
 def api(path, params=None):
@@ -29,30 +40,45 @@ def api(path, params=None):
     req = urllib.request.Request(
         url, headers={"Authorization": "Basic " + token, "Accept": "application/json"}
     )
-    return json.load(urllib.request.urlopen(req, timeout=60))
+    return json.load(OPENER.open(req, timeout=60))
 
 
-COLOUR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
-SEVERITY = {  # name -> (label, ANSI colour)
-    "Serious security issue": ("Serious", "35"),
-    "Minor security issue": ("Minor", "31"),
-    "Could be a security issue": ("Maybe", "33"),
+HTML = []
+SEVERITY = {  # name -> (label, square)
+    "Serious security issue": ("Serious", "🔴"),
+    "Minor security issue": ("Minor", "🟠"),
+    "Could be a security issue": ("Unsure", "🟡"),
 }
-GREEN_STATUSES = {"closed", "tested", "waiting for testing"}
+PENDING = "⚪"
+GREEN_STATUSES = {"closed", "tested", "waiting for testing"}  # also the "will land" statuses
 
 
-def paint(text, code):
-    return f"\033[{code}m{text}\033[0m" if COLOUR else text
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+KEY = re.compile(r"[A-Z][A-Z0-9]*-\d+")
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+PLAIN_LINES = []
+RELEASE_LINES = []
 
 
-def abbreviate(status):
-    status = re.sub(r"peer review", "PR", status, flags=re.I)
-    status = re.sub(r"integration review", "IR", status, flags=re.I)
-    status = re.sub(r"development in progress", "In dev", status, flags=re.I)
-    return re.sub(r"problem during testing", "Testing", status, flags=re.I)
+def note(line):
+    print(line, file=sys.stderr)
+    RELEASE_LINES.append(line)
 
 
-def list_issues(jql):
+def emit(line="", clipboard=None):
+    print(line)
+    PLAIN_LINES.append(line if clipboard is None else clipboard)
+
+
+def severity_line(items):
+    counts = {label: 0 for label, _ in SEVERITY.values()}
+    for row in items:
+        counts[row[1]] = counts.get(row[1], 0) + 1
+    squares = {label: sq for label, sq in SEVERITY.values()}
+    return "  ".join(f"{squares.get(label, PENDING)} {n} {label}" for label, n in counts.items() if n)
+
+
+def fetch_rows(jql):
     params = {"jql": jql, "fields": "summary,status,security", "maxResults": 100}
     rows = []
     while True:
@@ -60,12 +86,23 @@ def list_issues(jql):
         for i in data["issues"]:
             f = i["fields"]
             sec = (f.get("security") or {}).get("name", "")
-            label, colour = SEVERITY.get(sec, (sec, "0"))
-            rows.append((i["key"], label, colour, f["status"]["name"], f["summary"].strip()))
+            label, colour = SEVERITY.get(sec, (sec, PENDING))
+            if not KEY.fullmatch(i["key"]):
+                continue
+            clean = lambda t: CONTROL.sub("", t).strip()
+            rows.append((i["key"], clean(label), colour, clean(f["status"]["name"]), clean(f["summary"])))
         token = data.get("nextPageToken")
         if data.get("isLast", True) or not token:
-            break
+            return rows
         params["nextPageToken"] = token
+
+
+def list_issues(jql):
+    rows = fetch_rows(jql)
+    housekeeping = fetch_rows(
+        'project = MDL AND level is not EMPTY AND summary ~ "\\"Prepare security advisories\\"" '
+        "AND resolution is EMPTY ORDER BY created DESC"
+    )
     severity_rank = {name: n for n, name in enumerate(SEVERITY)}
     status_rank = {"closed": 0, "tested": 1, "waiting for testing": 2}
     sev_by_label = {label: name for name, (label, _) in SEVERITY.items()}
@@ -73,14 +110,40 @@ def list_issues(jql):
         severity_rank.get(sev_by_label.get(r[1], r[1]), len(SEVERITY)),
         status_rank.get(r[3].lower(), 3),
     ))
-    width = max((len(abbreviate(r[3])) for r in rows), default=0)
-    for key, label, colour, status, title in rows:
-        green = status.lower() in GREEN_STATUSES
-        status = abbreviate(status)
-        link = f"https://{HOST}/browse/{key}"
-        link = paint(link, "32") if green else link
-        status_cell = paint(status.ljust(width), "32") if green else status.ljust(width)
-        print(f"{link}  {paint(label.ljust(7), colour)}  {status_cell}  {title}")
+    def show(row):
+        key, label, colour, status, title = row
+        if len(title) > 100:
+            title = title[:100] + "..."
+        url = f"https://{HOST}/browse/{key}"
+        rest = f"{colour} {label.ljust(7)}  {title}"
+        emit(f"{url}  {rest}", f"[{key}]({url})  {rest}")
+        href = f"https://{HOST}/browse/{urllib.parse.quote(key)}"
+        html_rows.append(
+            f'<tr><td><a href="{href}">{html.escape(key)}</a></td>'
+            f"<td>{colour} {html.escape(label)}</td><td>{html.escape(title)}</td></tr>"
+        )
+
+    def section(heading, items):
+        counts = severity_line(items)
+        heading = f"{heading}: {counts}" if counts else heading
+        emit(heading)
+        HTML.append(f"<p><b>{html.escape(heading)}</b></p>")
+        html_rows.clear()
+        for row in items:
+            show(row)
+        HTML.append("<table>" + "".join(html_rows) + "</table>")
+        emit()
+
+    html_rows = []
+    if housekeeping:
+        for row in housekeeping:
+            show(row)
+        HTML.append("<table>" + "".join(html_rows) + "</table>")
+        emit()
+    landed = [r for r in rows if r[3].lower() in GREEN_STATUSES]
+    pending = [r for r in rows if r[3].lower() not in GREEN_STATUSES]
+    section(f"Landed ({len(landed)})", landed)
+    section(f"Not landed ({len(pending)})", pending)
 
 
 def from_tracker():
@@ -100,9 +163,9 @@ def from_tracker():
     def names(d):
         return sorted((v["name"] for v in real if v["releaseDate"] == d), key=lambda n: [int(x) for x in n.split(".")])
 
-    print(f"Last release: {last} ({', '.join(names(last))})", file=sys.stderr)
+    note(f"Last release: {last} ({', '.join(names(last))})")
     if nxt:
-        print(f"Next release: {nxt} ({', '.join(names(nxt))})", file=sys.stderr)
+        note(f"Next release: {nxt} ({', '.join(names(nxt))})")
     return last
 
 
@@ -110,8 +173,8 @@ def from_moodledev():
     req = urllib.request.Request(
         "https://moodledev.io/general/releases", headers={"User-Agent": "mdl-security"}
     )
-    html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace")
-    text = re.sub(r"<[^>]+>", " ", html)
+    page = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace")
+    text = re.sub(r"<[^>]+>", " ", page)
     today = date.today()
     found = []
     for m in re.finditer(r"\b(\d{1,2}) (January|February|March|April|May|June|July|August|September|October|November|December) (\d{4})\b", text):
@@ -123,26 +186,88 @@ def from_moodledev():
     return max(found).isoformat()
 
 
+GTK_HELPER = r"""
+import sys, gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk, Gdk, GLib
+html_text, plain = sys.stdin.read().split("\0", 1)
+Gtk.init()
+cb = Gdk.Display.get_default().get_clipboard()
+provider = Gdk.ContentProvider.new_union([
+    Gdk.ContentProvider.new_for_bytes("text/html", GLib.Bytes.new(html_text.encode())),
+    Gdk.ContentProvider.new_for_value(plain),
+])
+loop = GLib.MainLoop()
+cb.set_content(provider)
+cb.connect("changed", lambda c: None if c.is_local() else loop.quit())
+print("ready", flush=True)
+loop.run()
+"""
+
+
+def copy_html(body, plain):
+    """Set the clipboard to text/html plus a plain-text fallback, held by a background helper."""
+    try:
+        env = dict(os.environ, GDK_BACKEND="x11")
+        proc = subprocess.Popen(
+            [sys.executable, "-c", GTK_HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env=env, start_new_session=True,
+        )
+        proc.stdin.write((body + "\0" + plain).encode())
+        proc.stdin.close()
+        if proc.stdout.readline().strip() == b"ready":
+            print("HTML version copied to clipboard", file=sys.stderr)
+            return
+    except Exception:
+        pass
+    if shutil.which("wl-copy"):
+        cmd = ["wl-copy", "--type", "text/html"]
+    elif shutil.which("xclip"):
+        cmd = ["xclip", "-selection", "clipboard", "-t", "text/html"]
+    else:
+        cmd = None
+    if cmd:
+        subprocess.run(cmd, input=body.encode(), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print("HTML version copied to clipboard (HTML only)", file=sys.stderr)
+        return
+    path = os.path.expanduser("~/.cache/mdl-security.html")
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(body)
+    os.chmod(path, 0o600)
+    print(f"HTML not copied: no clipboard tool. Saved to {path}", file=sys.stderr)
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--date":
         since = sys.argv[2]
+        if not DATE.fullmatch(since):
+            sys.exit("--date must be YYYY-MM-DD")
     else:
         try:
             since = from_tracker()
         except Exception as e:
             print(f"Tracker lookup failed ({e}); using moodledev.io", file=sys.stderr)
             since = from_moodledev()
-            print(f"Last release: {since}", file=sys.stderr)
+            note(f"Last release: {since}")
     jql = (
-        f'project = MDL AND level is not EMPTY AND status != Open AND (fixVersion is EMPTY OR fixVersion not in releasedVersions(MDL)) AND updated >= "{since}" '
+        f'project = MDL AND level is not EMPTY AND status != Open AND summary !~ \'"Prepare security advisories"\' AND (resolution is EMPTY OR resolution in (Fixed, Done)) AND (fixVersion is EMPTY OR fixVersion not in releasedVersions(MDL)) AND updated >= "{since}" '
         "ORDER BY level DESC, updated DESC"
     )
-    print(f"https://{HOST}/issues/?jql=" + urllib.parse.quote(jql, safe=""))
-    print()
+    url = f"https://{HOST}/issues/?jql=" + urllib.parse.quote(jql, safe="")
     try:
         list_issues(jql)
     except Exception as e:
         print(f"Issue listing failed: {e}", file=sys.stderr)
+        print(url)
+        return
+    emit(url, f"[Tracker search]({url})")
+    release_html = "".join(f"{html.escape(l)}<br>" for l in RELEASE_LINES)
+    copy_html(
+        f"<p>{release_html}</p>" + "".join(HTML) + f'<p><a href="{url}">Tracker search</a></p>',
+        "\n".join(RELEASE_LINES + PLAIN_LINES),
+    )
 
 
 main()
