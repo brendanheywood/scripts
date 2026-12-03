@@ -115,12 +115,12 @@ def list_issues(jql):
         if len(title) > 100:
             title = title[:100] + "..."
         url = f"https://{HOST}/browse/{key}"
-        rest = f"{colour} {label.ljust(7)}  {title}"
-        emit(f"{url}  {rest}", f"[{key}]({url})  {rest}")
+        rest = title
+        emit(f"{colour} {url}  {rest}", f"{colour} [{key}]({url})  {rest}")
         href = f"https://{HOST}/browse/{urllib.parse.quote(key)}"
         html_rows.append(
-            f'<tr><td><a href="{href}">{html.escape(key)}</a></td>'
-            f"<td>{colour} {html.escape(label)}</td><td>{html.escape(title)}</td></tr>"
+            f'<tr><td>{colour} <a href="{href}">{html.escape(key)}</a></td>'
+            f"<td>{html.escape(title)}</td></tr>"
         )
 
     def section(heading, items):
