@@ -216,7 +216,7 @@ def copy_html(body, plain):
         proc.stdin.write((body + "\0" + plain).encode())
         proc.stdin.close()
         if proc.stdout.readline().strip() == b"ready":
-            print("HTML version copied to clipboard", file=sys.stderr)
+            print("Markdown version copied to clipboard", file=sys.stderr)
             return
     except Exception:
         pass
