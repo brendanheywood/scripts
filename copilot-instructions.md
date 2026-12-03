@@ -7,3 +7,5 @@ Always run PHP CLI scripts (phpunit, behat, admin/cli/*.php, ad-hoc scripts) ins
 When mentioning GitHub issues or pull requests, always use full URLs (e.g. https://github.com/catalyst/moodle-auth_outage/pull/430), never bare #123 numbers, so links never resolve to the wrong repository.
 
 Never run `php public/admin/tool/phpunit/cli/util.php --buildcomponentconfigs`. It litters every plugin repo with untracked `phpunit.xml` and `tests/phpunit.xml` files. Run tests with the root `phpunit.xml` instead, e.g. `vendor/bin/phpunit path/to/tests/foo_test.php`.
+
+Always bump the version number (`version.php`, or `$plugin->version`) whenever you add, change or remove a lang string, in any plugin or in core, so the string cache is invalidated and the upgrade runs. Afterwards run the PHPUnit delta upgrade (`util.php --upgrade`).
