@@ -8,4 +8,4 @@ When mentioning GitHub issues or pull requests, always use full URLs (e.g. https
 
 Never run `php public/admin/tool/phpunit/cli/util.php --buildcomponentconfigs`. It litters every plugin repo with untracked `phpunit.xml` and `tests/phpunit.xml` files. Run tests with the root `phpunit.xml` instead, e.g. `vendor/bin/phpunit path/to/tests/foo_test.php`.
 
-Always bump the version number (`version.php`, or `$plugin->version`) whenever you add, change or remove a lang string, in any plugin or in core, so the string cache is invalidated and the upgrade runs. Afterwards run the PHPUnit delta upgrade (`util.php --upgrade`).
+Always bump the version number (`version.php`, or `$plugin->version`) by incrementing it by exactly one (the last digit, e.g. 2026051228 -> 2026051229), never jumping to a new date, whenever you add, change or remove a lang string, in any plugin or in core, so the string cache is invalidated and the upgrade runs. Afterwards run the PHPUnit delta upgrade (`util.php --upgrade`).
