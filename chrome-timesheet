@@ -2,17 +2,26 @@
 """Clone one day of Chrome history into a standalone SQLite db and
 summarise it as timesheet blocks.
 
-Usage: chrome-timesheet [-d YYYY-MM-DD] [-p PROFILE_DIR] [-o OUT.db]
+Usage: chrome-timesheet [-d YYYY-MM-DD] [-p PROFILE_DIR] [-o OUT.db] [--no-copilot]
+
+Copilot CLI sessions (~/.copilot/session-store.db) are merged in as a second source.
 """
-import argparse, os, re, shutil, sqlite3, tempfile, textwrap
+import argparse, os, re, shutil, sqlite3, subprocess, tempfile, textwrap
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse, parse_qs
 
 DAY_START = 6  # work day runs 6am to 6am
 CAP_MIN = 10  # a single visit counts for at most this many minutes
 WINDOW_MIN = 60  # time on the same task within this window of its first visit is summed into one row
+COPILOT_CAP_MIN = 15  # a copilot turn counts for at most this long (until the next turn)
+PROX_MIN = 15  # unkeyed copilot sessions inherit a task seen in the browser within this many minutes
+LOCAL_RE = r'(^|\.)(localhost|local|test|dev|lan)(:\d+)?$|^\d+\.\d+\.\d+\.\d+(:\d+)?$'  # dev-site hosts
+BBB_NEAR_MIN = 30  # a generic-titled bbb visit takes the room name of a named one this close
 IGNORE = ('mail.google.com', 'youtube.com')  # matched as domain suffix
+
+
+WR_RE = re.compile(r'\bWR[-# _]?(\d+)\b', re.I)
 
 
 def wr_number(url, title):
@@ -63,6 +72,21 @@ def github_repo(url):
     return f'{parts[0]}/{parts[1]}'
 
 
+def bbb_cm(url):
+    """(host, cmid) for a moodle bigbluebuttonbn view/join url."""
+    u = urlparse(url)
+    if '/mod/bigbluebuttonbn/' not in u.path:
+        return None
+    i = parse_qs(u.query).get('id')
+    return (u.netloc, i[0]) if i else None
+
+
+def is_bbb(url, title):
+    u = urlparse(url)
+    return ('/mod/bigbluebuttonbn/' in u.path or '/bigbluebutton/' in u.path or 'bbb' in u.netloc
+            or (title or '').startswith('BigBlueButton'))
+
+
 def is_ref(url):
     d = urlparse(url).netloc
     return 'wrms' in d or d in JIRA_HOSTS or d in CHAT_HOSTS
@@ -96,6 +120,108 @@ def print_table(headers, rows, wrap=0):
             print(line([c if i == 0 else '' for c in r[:-1]] + [l]))
 
 
+_git_cache = {}
+
+
+def git_label(path):
+    """'repo@branch' for the git checkout containing path (branch is the current one)."""
+    d = os.path.dirname(path) if not os.path.isdir(path) else path
+    while d and d != '/' and not os.path.exists(os.path.join(d, '.git')):
+        d = os.path.dirname(d)
+    if not d or d == '/':
+        return None
+    if d not in _git_cache:
+        def git(*args):
+            r = subprocess.run(['git', '-C', d, *args], capture_output=True, text=True)
+            return r.stdout.strip() if r.returncode == 0 else ''
+        remote = re.sub(r'(\.git)?/?$', '', git('remote', 'get-url', 'origin'))
+        name = '/'.join(re.split(r'[/:]', remote)[-2:]) if remote else os.path.basename(d)
+        _git_cache[d] = f"{name}@{git('rev-parse', '--abbrev-ref', 'HEAD') or '?'}"
+    return _git_cache[d]
+
+
+def load_copilot(day, db_path):
+    """Copilot sessions with turn times (minutes since `day`) for the work day."""
+    if not os.path.exists(db_path):
+        return []
+    tmp = tempfile.mkdtemp()
+    try:
+        for ext in ('', '-wal', '-shm'):
+            if os.path.exists(db_path + ext):
+                shutil.copy2(db_path + ext, os.path.join(tmp, 'c.db' + ext))
+        c = sqlite3.connect(os.path.join(tmp, 'c.db'))
+        sessions = {}
+        files = {}
+        for sid, idx, path in c.execute('SELECT session_id, turn_index, file_path FROM session_files'):
+            files.setdefault((sid, idx), []).append(path)
+        for sid, idx, ts, cwd, repo, branch, summary in c.execute(
+                'SELECT s.id, t.turn_index, t.timestamp, s.cwd, s.repository, s.branch, s.summary '
+                'FROM turns t JOIN sessions s ON s.id = t.session_id ORDER BY t.timestamp'):
+            utc = datetime.fromisoformat(ts.replace('Z', '+00:00').replace(' ', 'T'))
+            if utc.tzinfo is None:
+                utc = utc.replace(tzinfo=timezone.utc)
+            m = (utc.astimezone().replace(tzinfo=None) - day).total_seconds() / 60
+            if 0 <= m < 1440:
+                s = sessions.setdefault(sid, dict(id=sid, cwd=cwd or '', repo=repo, branch=branch or '',
+                                                  summary=summary or '', turns=[]))
+                found = Counter(filter(None, (git_label(f) for f in files.get((sid, idx), []))))
+                s['turns'].append((m, found.most_common(1)[0][0] if found else None))
+        c.close()
+        for s in sessions.values():
+            # turns without file edits inherit the nearest earlier (else later) known repo
+            known = [lab for _, lab in s['turns'] if lab] or [git_label(s['cwd']) if s['cwd'] else None]
+            last = known[0]
+            filled = []
+            for m, lab in s['turns']:
+                last = lab or last
+                filled.append((m, last))
+            s['turns'] = filled
+        return list(sessions.values())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def link_session(s, events, lo, hi):
+    """(kind, key, inferred) for a copilot session: explicit WR/MDL id, else the task
+    the browser was on around the same time, else a plain copilot block by cwd/branch."""
+    labels = Counter(lab for _, lab in s['turns'] if lab)
+    text = f"{s['branch']} {s['summary']} " + ' '.join(labels)
+    m = WR_RE.search(text)
+    if m:
+        return 'wr', int(m.group(1)), False
+    m = MDL_KEY.search(text)
+    if m:
+        return 'jira', m.group(1), False
+    tally = Counter()
+    for e in events:
+        if e['kind'] in ('wr', 'jira'):
+            ov = min(e['end'], hi + PROX_MIN) - max(e['t'], lo - PROX_MIN)
+            if ov > 0:
+                tally[(e['kind'], e['key'])] += ov
+    if tally:
+        (kind, key), _ = tally.most_common(1)[0]
+        return kind, key, True
+    tail = '/'.join(s['cwd'].rstrip('/').split('/')[-2:])
+    return 'copilot', labels.most_common(1)[0][0] if labels else f"{tail} {s['branch']}".strip(), False
+
+
+def union_min(ivs):
+    total, cur_e = 0, None
+    for lo, hi in sorted(ivs):
+        if cur_e is None or lo > cur_e:
+            total += hi - lo
+            cur_e = hi
+        elif hi > cur_e:
+            total += hi - cur_e
+            cur_e = hi
+    return total
+
+
+def fmt_dur(mins):
+    mins = round(mins)
+    return f'{mins // 60}:{mins % 60:02d}'
+
+
 EPOCH_DELTA_US = 11644473600 * 1000000  # Chrome epoch (1601) -> Unix (1970)
 
 
@@ -105,6 +231,8 @@ def main():
                     help='work day (runs DAY_START:00 to DAY_START:00 next day)')
     ap.add_argument('-p', '--profile', default=os.path.expanduser('~/.config/google-chrome/Default'))
     ap.add_argument('-o', '--out')
+    ap.add_argument('--copilot-db', default=os.path.expanduser('~/.copilot/session-store.db'))
+    ap.add_argument('--no-copilot', action='store_true', help='ignore copilot sessions')
     a = ap.parse_args()
 
     day = datetime.strptime(a.date, '%Y-%m-%d') + timedelta(hours=DAY_START)
@@ -165,40 +293,101 @@ def main():
             wr_titles[wr] = title
 
     # Each visit holds the focus from its start for its duration (capped), but never
-    # past the next visit. Time is then summed per task (WR / repo / room / other),
-    # so tasks interleaved within WINDOW_MIN become one row each with a cumulative total.
-    blocks = []
-    open_blocks = {}
+    # past the next visit. Copilot turns do the same within their session. Everything
+    # becomes an event keyed by task (WR / jira / repo / room / other); time is then summed
+    # per task as the union of intervals, so overlapping browser + copilot time counts once.
+    events = []
     jira_titles = {}
+    # moodle bbb activity titles ("Room | Site") name the meeting; join urls only say "BigBlueButton"
+    bbb_names = {}
+    for _, url, _, title, _, _, _ in visits:
+        cm = bbb_cm(url)
+        if cm and title and ' | ' in title and title != 'BigBlueButton':
+            bbb_names.setdefault(cm, title.rsplit(' | ', 1)[0])
+    # the html5client page loads with a generic title and is renamed a few seconds later, so
+    # a bare "BigBlueButton" visit takes the nearest named bbb visit (before or after) nearby
+    bbb_named = []
+    for t, url, _, title, wr, jira, _ in visits:
+        m = re.match(r'BigBlueButton - (.+?) - ', title or '')
+        name = m.group(1) if m else bbb_names.get(bbb_cm(url))
+        if name and is_bbb(url, title) and not (wr or jira):
+            bbb_named.append((t, name))
     for n, (t, url, domain, title, wr, jira, dur) in enumerate(visits):
         nxt = visits[n + 1][0] if n + 1 < len(visits) else t + CAP_MIN
         end = min(t + min(dur / 60, CAP_MIN), nxt)
         room = chat_room(url, title)
         repo = github_repo(url)
+        room_name = None
+        if is_bbb(url, title) and not (wr or jira):
+            m = re.match(r'BigBlueButton - (.+?) - ', title or '')
+            room_name = (m.group(1) if m else bbb_names.get(bbb_cm(url)))
+            if not room_name and bbb_named:
+                tn, name = min(bbb_named, key=lambda x: abs(x[0] - t))
+                if abs(tn - t) <= BBB_NEAR_MIN:
+                    room_name = name
         if wr:
             kind, key = 'wr', wr
         elif jira:
             kind, key = 'jira', jira
             if title and jira in title:
                 jira_titles.setdefault(jira, title)
+        elif room_name:
+            kind, key = 'bbb', room_name
         elif repo:
             kind, key = 'gh', repo
         elif room and dur > 60:
             kind, key = 'chat', room
         else:
             kind, key = 'other', None
-        b = open_blocks.get((kind, key))
-        if b and t - b['start'] <= WINDOW_MIN:
-            b['end'] = max(b['end'], end)
-            b['spent'] += end - t
+        events.append(dict(t=t, end=end, kind=kind, key=key, src='browser', domain=domain,
+                           title=title, inferred=False, local=bool(re.search(LOCAL_RE, domain))))
+
+    browser_events = list(events)
+    spans = []
+    for s in ([] if a.no_copilot else load_copilot(day, a.copilot_db)):
+        tl = sorted(s['turns'])
+        turns = [m for m, _ in tl]
+        ends = [min(turns[i] + COPILOT_CAP_MIN, turns[i + 1] if i + 1 < len(turns) else 1e9)
+                for i in range(len(turns))]
+        lo, hi = turns[0], max(ends)
+        kind, key, inferred = link_session(s, browser_events, lo, hi)
+        spans.append((lo, hi, kind, key))
+        for (t, lab), end in zip(tl, ends):
+            events.append(dict(t=t, end=end, kind=kind, key=key, src='copilot', domain='',
+                               title=s['summary'], label=lab, inferred=inferred))
+
+    # testing the dev site while a copilot session is active belongs to that session's task
+    for e in browser_events:
+        if e['kind'] == 'other' and e['local']:
+            for lo, hi, kind, key in spans:
+                if lo <= e['t'] <= hi:
+                    e.update(kind=kind, key=key, inferred=True)
+                    break
+
+    events.sort(key=lambda e: e['t'])
+    blocks = []
+    open_blocks = {}
+    for e in events:
+        k = (e['kind'], e['key'])
+        b = open_blocks.get(k)
+        if b and e['t'] - b['start'] <= WINDOW_MIN:
+            b['end'] = max(b['end'], e['end'])
         else:
-            b = dict(kind=kind, key=key, start=t, end=end, spent=end - t, doms=Counter(), titles=Counter())
+            b = dict(kind=e['kind'], key=e['key'], start=e['t'], end=e['end'], doms=Counter(),
+                     titles=Counter(), labels=Counter(), ivs={'browser': [], 'copilot': []}, sums=Counter(), inferred=False)
             blocks.append(b)
-            open_blocks[(kind, key)] = b
-        if kind == 'other':
-            b['doms'][domain] += 1
-            if title:
-                b['titles'][title] += 1
+            open_blocks[k] = b
+        b['ivs'][e['src']].append((e['t'], e['end']))
+        b['inferred'] |= e['inferred']
+        if e['src'] == 'copilot':
+            if e['title']:
+                b['sums'][e['title']] += 1
+            if e['label']:
+                b['labels'][e['label']] += 1
+        elif e['kind'] == 'other':
+            b['doms'][e['domain']] += 1
+            if e['title']:
+                b['titles'][e['title']] += 1
 
     def wr_line(w):
         t = re.sub(r'^WR #\d+\s*-?\s*', '', wr_titles.get(w, ''))
@@ -209,7 +398,10 @@ def main():
 
     rows_out = []
     for b in blocks:
-        if b['kind'] != 'wr' and round(b['spent']) < 1:
+        bro, cop = union_min(b['ivs']['browser']), union_min(b['ivs']['copilot'])
+        spent = union_min(b['ivs']['browser'] + b['ivs']['copilot'])
+        b['spent'] = spent
+        if b['kind'] != 'wr' and round(spent) < 1:
             continue
         lo = round(b['start'])
         hi = max(round(b['end']), lo + 1)
@@ -224,14 +416,31 @@ def main():
             summary = 'github: ' + b['key']
         elif b['kind'] == 'chat':
             summary = 'chat: ' + b['key']
+        elif b['kind'] == 'bbb':
+            summary = '🔵 bbb: ' + b['key']
         else:
             summary = ', '.join(f'{d} ({n})' for d, n in b['doms'].most_common(3))
             top = b['titles'].most_common(2)
             if top:
                 summary += ' | ' + ' / '.join(t[:50] for t, _ in top)
+        csum = ''
+        if cop:
+            csum = ', '.join(l for l, _ in b['labels'].most_common(2))
+            sums = ' / '.join(t[:50] for t, _ in b['sums'].most_common(2))
+            csum = f'{csum}: {sums}' if csum and sums else csum or sums
         mins = max(round(b['spent']), 1)
-        rows_out.append((tm, f'{mins // 60}:{mins % 60:02d}', wr, summary if wr else '   ' + summary))
-    print_table(['Time', 'Dur', 'WR', 'Summary'],
+        dur = fmt_dur(mins) + ('~' if b['inferred'] else '')
+        ind = '' if wr else '   '
+        if b['kind'] == 'copilot':
+            rows_out.append((tm, dur, f'copilot {fmt_dur(cop)}', wr, ind + 'copilot: ' + csum))
+        elif cop:
+            ov = f' ({fmt_dur(bro + cop - spent)} overlap)' if bro and bro + cop > spent else ''
+            rows_out.append((tm, dur, f'browser {fmt_dur(bro)}' if bro else '', wr, ind + summary))
+            rows_out.append(('', '', f'copilot {fmt_dur(cop)}{ov}', '', '   ' + csum))
+        else:
+            rows_out.append((tm, dur, '', wr, ind + summary))
+    print('~ = some time linked by timing/dev-site, not an explicit id.\n')
+    print_table(['Time', 'Dur', 'Src', 'WR', 'Summary'],
                 [list(r) for r in rows_out], wrap=100)
     db.close()
 
