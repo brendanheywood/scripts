@@ -9,7 +9,8 @@ use warnings;
 
 my $msgwidth = 72;
 my $tracker = 'https://moodle.atlassian.net/browse/';
-my ($blue, $gray, $green, $orange, $magenta, $reset) = -t STDOUT ? ("\e[34m", "\e[90m", "\e[32m", "\e[38;5;208m", "\e[35m", "\e[0m") : ('', '', '', '', '', '');
+my $link = -t STDOUT;
+my ($blue, $gray, $green, $orange, $magenta, $reset) = -t STDOUT ? ("\e[94m", "\e[90m", "\e[32m", "\e[38;5;208m", "\e[35m", "\e[0m") : ('', '', '', '', '', '');
 
 open(my $git, '-|', 'git', 'branch', '-vv', '--sort=committerdate', @ARGV)
     or die "Cannot run git: $!\n";
@@ -99,6 +100,8 @@ for my $b (map { $_->[1] } @refrows) {
         next if $c eq $b;
         my $rank = $c =~ /^(main|master|MOODLE_\d+_STABLE)$/ ? 1 : 0;
         my $same = $tip{$c} eq $tip{$b};
+        # A stable/main-like branch is never nested under a feature branch (e.g. one it merged).
+        next if !$rank && $b =~ /^(main|master|MOODLE_\d+_STABLE)$/;
         # Branches at the same commit: only a stable/main-like branch can be the parent.
         next if $same && (!$rank || $b =~ /^(main|master|MOODLE_\d+_STABLE)$/);
         my ($x, $y) = sort $tip{$b}, $tip{$c};
@@ -159,11 +162,19 @@ if (@newcache && open(my $out, '>>', $cachefile)) {
     close($out);
 }
 
+# With links on, a branch's tracker key is shown in front of a message lacking one.
+sub with_key {
+    my ($name, $msg) = @_;
+    return $msg if !$link || $msg =~ /\bMDL-\d+/ || $name !~ /(MDL-\d+)/;
+    return "$1 $msg";
+}
+
 # Shrink the message column to the longest message shown.
 my $longest = 0;
 for my $row (grep { ref $_ } @rows) {
     my $r = $row->[3];
     $r =~ s/^\[[^\]]*\]\s*//;
+    $r = with_key($row->[1], $r);
     my $l = length $r;
     $longest = $l if $l > $longest;
 }
@@ -192,21 +203,23 @@ for my $row (@rows) {
         $upstream = $1;
     }
     $upstream = "$orange" . '[not pushed]' . $reset if !$upstream && !$on_origin{$name};
+    $rest = with_key($name, $rest);
     $rest = substr($rest, 0, $msgwidth - 3) . '...' if length $rest > $msgwidth;
     my $msg = $rest;
     if ($upstream) {
         my $gap = $msgwidth - length($rest) + 4;
         $msg .= join '', map { $_ && $_ < $gap - 1 && (length($rest) + $_) % 2 == 1 ? "$gray.$reset" : ' ' } 0 .. $gap - 1;
     }
+    my $inmsg = $link && $msg =~ s/\b(MDL-\d+)/$blue\e]8;;$tracker$1\e\\$1\e]8;;\e\\$reset/;
     my $color = !$on_origin{$name} ? $orange : ($theirs{$name} || $other) ? $magenta : $marker =~ /\*/ ? $green : '';
     my $reset_name = $color ? $reset : '';
     print $color . $marker . $tree . $name . $reset_name . (' ' x ($width - $treelen - length $name)) . " "
         . "$sha " . $date . (' ' x ($agewidth - length $date)) . "  " . $msg . $upstream . "\n";
-    if ($name =~ /(MDL-\d+)/) {
+    if (!$inmsg && $name =~ /(MDL-\d+)/) {
         my $issue = $1;
         my $c = $cont{$name} // '';
         my $clen = length $c;
         $c =~ s/\|/\xe2\x94\x82/g;
-        print ' ' x length($marker), $c, ' ' x ($width - $clen + 1 + length($sha) + 1 + $agewidth + 2), "$blue$tracker$issue$reset\n";
+        print ' ' x length($marker), $c, ' ' x ($width - $clen + 1 + length($sha) + 1 + $agewidth + 2), ($link ? "$blue\e]8;;$tracker$issue\e\\$issue\e]8;;\e\\$reset" : "$blue$tracker$issue$reset"), "\n";
     }
 }
