@@ -2,12 +2,16 @@
 # List 3rd party Moodle plugins (nested git checkouts) listed in
 # .git/info/exclude, like `git submodule status`.
 #
-# Usage: mdl-plugins [dir]
+# Usage: mdl-plugins [-d|--dirty] [dir]
+#   -d, --dirty  only show plugins in progress: uncommitted/untracked changes, a non-stable
+#                branch, or commits not pushed to upstream
 set -euo pipefail
 
+dirtyonly=0
 while [ $# -gt 0 ]; do
     case "$1" in
-        -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -d|--dirty) dirtyonly=1 ;;
+        -h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) dir="$1" ;;
     esac
     shift
@@ -35,7 +39,7 @@ if [ ${#plugins[@]} -eq 0 ]; then
     parent=$(git -C "$root/.." rev-parse --show-toplevel 2>/dev/null || true)
     if [ -n "$parent" ] && [ "$parent" != "$root" ]; then
         echo "Inside nested repo of $parent, running there" >&2
-        exec "$0" "$parent"
+        exec "$0" $([ "$dirtyonly" = 1 ] && echo --dirty) "$parent"
     fi
 fi
 
@@ -61,6 +65,17 @@ for p in "${plugins[@]}"; do
         dirty="+"
     elif [ -n "$(git -C "$p" ls-files --others --exclude-standard 2>/dev/null | head -1)" ]; then
         dirty="!"
+    fi
+    if [ "$dirtyonly" = 1 ]; then
+        wip=0
+        [ "$dirty" != " " ] && wip=1
+        case "$branch" in
+            *STABLE|main|master) ;;
+            *) wip=1 ;; # feature branch or detached HEAD
+        esac
+        ahead=$(git -C "$p" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)
+        [ "$ahead" != 0 ] && wip=1 # unpushed commits
+        [ "$wip" = 1 ] || continue
     fi
     sha="$dirty$sha"
     case "$sha" in

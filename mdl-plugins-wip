@@ -1,0 +1,7 @@
+#!/bin/bash
+# List 3rd party Moodle plugins with work in progress (uncommitted or untracked
+# changes, a non-stable branch, or unpushed commits). Same as mdl-plugins, but
+# hides everything else.
+#
+# Usage: mdl-plugins-wip [dir]
+exec "$(dirname "$(readlink -f "$0")")/mdl-plugins" --dirty "$@"
