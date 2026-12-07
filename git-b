@@ -1,234 +1,401 @@
 #!/usr/bin/perl
-# List branches like `git branch -vv`, sorted by commit date, with:
-#  - MDL backport branches (MDL-xxx-name-MOODLE_nnn_STABLE) hidden
-#  - the name column shrunk to fit what is shown
-#  - the short hash and age of the last commit
-#  - a tracker link on its own line, aligned with the third column
+# List branches like `git branch -vv`, sorted by commit date, as a tree showing
+# where each branch was forked from. Each line has:
+#  - the branch name, prefixed by the number of commits it is ahead of its parent
+#  - the short hash and a compact age ("3d", "7w"), orange after 2 weeks, red after 6
+#  - the last commit message, then the upstream state ([origin], [ahead 1], ...)
+#  - Jira keys (MDL-123) as clickable terminal links when writing to a terminal
+#
+# MDL backport branches (MDL-xxx-name-MOODLE_nnn_STABLE) are hidden. Any extra
+# arguments are passed on to `git branch`.
 use strict;
 use warnings;
 
-my $msgwidth = 72;
-my $tracker = 'https://moodle.atlassian.net/browse/';
-my $link = -t STDOUT;
-my $red = -t STDOUT ? "\e[91m" : '';
-my ($blue, $gray, $green, $orange, $magenta, $reset) = -t STDOUT ? ("\e[94m", "\e[90m", "\e[32m", "\e[38;5;208m", "\e[35m", "\e[0m") : ('', '', '', '', '', '');
+my $TRACKER_URL    = 'https://moodle.atlassian.net/browse/';
+my $MAX_MSG_WIDTH  = 72;
+my $ORANGE_AFTER   = 14 * 86400;
+my $RED_AFTER      = 42 * 86400;
+my $STABLE_NAME    = qr/^(?:main|master|MOODLE_\d+_STABLE)$/;
+my $BACKPORT_LINE  = qr/^..MDL-\S+-MOODLE_[0-9]+_STABLE /;
+my $ISSUE_KEY      = qr/MDL-\d+/;
 
-open(my $git, '-|', 'git', 'branch', '-vv', '--abbrev=6', '--sort=committerdate', @ARGV)
-    or die "Cannot run git: $!\n";
+my $is_tty = -t STDOUT;
+my %colour = map { $_ => '' } qw(red blue gray green orange magenta reset);
+%colour = (
+    red     => "\e[91m",
+    blue    => "\e[94m",
+    gray    => "\e[90m",
+    green   => "\e[32m",
+    orange  => "\e[38;5;208m",
+    magenta => "\e[35m",
+    reset   => "\e[0m",
+) if $is_tty;
 
-my %age;
-chomp(my $me = `git config user.email`);
-my %theirs;
-my %secs;
-open(my $refs, '-|', 'git', 'for-each-ref', '--format=%(refname:short)%09%(committerdate:relative)%09%(authoremail)%09%(committerdate:unix)', 'refs/heads')
-    or die "Cannot run git: $!\n";
-while (<$refs>) {
-    chomp;
-    my ($ref, $date, $email, $unix) = split /\t/, $_, 4;
-    $secs{$ref} = time - $unix;
-    $date =~ s/ ago$//;
-    $date =~ s/,//g;
-    $date =~ s/(\d+) (second|minute|hour|day|week|month|year)s?/$1 . {second => 's', minute => 'm', hour => 'h', day => 'd', week => 'w', month => 'mo', year => 'y'}->{$2}/ge;
-    $age{$ref} = $date;
-    $theirs{$ref} = 1 if $email ne "<$me>";
+# Box drawing characters as raw UTF-8 bytes, so string lengths stay ASCII based.
+my %box = (
+    tee   => "\xe2\x94\x9c\xe2\x94\x80",
+    elbow => "\xe2\x94\x94\xe2\x94\x80",
+    bar   => "\xe2\x94\x82",
+);
+
+main();
+
+sub main {
+    my $info = load_repo_info();
+    my ($rows, $other_lines) = load_branch_rows($info);
+
+    my $tips = $info->{tip};
+    my $parent = find_parents($rows, $tips);
+    my ($tree, $order) = build_tree($rows, $parent, $tips);
+    save_cache();
+
+    my %layout = measure($order, $tree);
+    print @$other_lines;
+    print_branch($_, $tree, \%layout, $info) for @$order;
 }
-close($refs);
 
-my %on_origin;
-open(my $origin, '-|', 'git', 'for-each-ref', '--format=%(refname:lstrip=3)', 'refs/remotes/origin')
-    or die "Cannot run git: $!\n";
-while (<$origin>) {
-    chomp;
-    $on_origin{$_} = 1;
+# ---------------------------------------------------------------------------
+# Gathering data from git
+# ---------------------------------------------------------------------------
+
+sub git_lines {
+    open(my $fh, '-|', 'git', @_) or die "Cannot run git: $!\n";
+    chomp(my @lines = <$fh>);
+    close($fh);
+    return @lines;
 }
-close($origin);
 
-my @rows;
-my $width = 0;
-my $agewidth = 0;
-my $shawidth = 0;
-while (my $line = <$git>) {
-    next if $line =~ /^..MDL-\S+-MOODLE_[0-9]+_STABLE /;
-    if ($line =~ /^(..)(\S+)\s+([0-9a-f]+)\s+(.*)$/) {
-        my $date = $age{$2} // '';
-        push @rows, [$1, $2, $date, $4, $3];
-        $width = length $2 if length $2 > $width;
-        $agewidth = length $date if length $date > $agewidth;
-        $shawidth = length $3 if length $3 > $shawidth;
-    } else {
-        push @rows, $line;
+# Per-branch facts that `git branch -vv` doesn't give us.
+sub load_repo_info {
+    my %info = (age => {}, secs => {}, others => {}, tip => {}, on_origin => {});
+    chomp(my $me = `git config user.email`);
+
+    my $format = join '%09', '%(refname:short)', '%(committerdate:relative)',
+        '%(authoremail)', '%(committerdate:unix)', '%(objectname)';
+    for (git_lines('for-each-ref', "--format=$format", 'refs/heads')) {
+        my ($ref, $relative, $email, $unix, $oid) = split /\t/, $_, 5;
+        $info{age}{$ref}    = compact_age($relative);
+        $info{secs}{$ref}   = time - $unix;
+        $info{tip}{$ref}    = $oid;
+        $info{others}{$ref} = 1 if $email ne "<$me>";
     }
-}
-close($git);
 
-# Arrange branches as a tree: the parent is the closest branch it was forked from,
-# i.e. the one whose merge-base with the branch is most recent (ties prefer
-# stable/main-like names). Branches contained in this branch can't be its parent.
-my @refrows = grep { ref $_ } @rows;
-my %idx;
-$idx{$refrows[$_][1]} = $_ for 0 .. $#refrows;
-my %tip;
-open(my $tips, '-|', 'git', 'for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads')
-    or die "Cannot run git: $!\n";
-while (<$tips>) {
-    chomp;
-    my ($oid, $b) = split ' ', $_, 2;
-    $tip{$b} = $oid;
+    $info{on_origin}{$_} = 1
+        for git_lines('for-each-ref', '--format=%(refname:lstrip=3)', 'refs/remotes/origin');
+
+    return \%info;
 }
-close($tips);
-# Results keyed by commit ids never change, so cache them between runs.
-chomp(my $gitdir = `git rev-parse --git-dir`);
-my $cachefile = "$gitdir/git-b-cache";
-my %cache;
-if (open(my $in, '<', $cachefile)) {
+
+# "1 year, 2 months ago" => "1y 2mo"
+sub compact_age {
+    my $age = shift;
+    my %unit = (second => 's', minute => 'm', hour => 'h', day => 'd', week => 'w', month => 'mo', year => 'y');
+    $age =~ s/ ago$//;
+    $age =~ s/,//g;
+    $age =~ s/(\d+) (second|minute|hour|day|week|month|year)s?/$1 . $unit{$2}/ge;
+    return $age;
+}
+
+# Parses `git branch -vv`. Returns the branch rows (oldest first, hence in
+# the order used to break ties) and any lines we couldn't parse.
+sub load_branch_rows {
+    my $info = shift;
+    my (@rows, @other_lines);
+
+    for my $line (git_lines('branch', '-vv', '--abbrev=6', '--sort=committerdate', @ARGV)) {
+        $line .= "\n";
+        next if $line =~ $BACKPORT_LINE;
+
+        if ($line !~ /^(..)(\S+)\s+([0-9a-f]+)\s+(.*)$/) {
+            push @other_lines, $line;
+            next;
+        }
+        my ($marker, $name, $sha, $rest) = ($1, $2, $3, $4);
+        my $upstream = $rest =~ s/^(\[[^\]]*\])\s*// ? $1 : '';
+        push @rows, {
+            marker   => $marker,
+            name     => $name,
+            sha      => $sha,
+            age      => $info->{age}{$name} // '',
+            secs     => $info->{secs}{$name} // 0,
+            message  => $rest,
+            upstream => $upstream,
+            index    => scalar @rows,
+        };
+    }
+    return (\@rows, \@other_lines);
+}
+
+# ---------------------------------------------------------------------------
+# Cache of git results that are keyed by commit ids, so never change
+# ---------------------------------------------------------------------------
+
+my (%cache, @new_cache, $cache_file);
+
+sub cached {
+    my ($key, $cmd) = @_;
+    load_cache() if !defined $cache_file;
+    return $cache{$key} if exists $cache{$key};
+
+    chomp(my $value = `$cmd`);
+    $cache{$key} = $value;
+    push @new_cache, "$key\t$value\n";
+    return $value;
+}
+
+sub load_cache {
+    chomp(my $gitdir = `git rev-parse --git-dir`);
+    $cache_file = "$gitdir/git-b-cache";
+    open(my $in, '<', $cache_file) or return;
     while (<$in>) {
         chomp;
-        my ($k, $v) = split /\t/, $_, 2;
-        $cache{$k} = $v // '';
+        my ($key, $value) = split /\t/, $_, 2;
+        $cache{$key} = $value // '';
     }
     close($in);
 }
-my @newcache;
-my $cached = sub {
-    my ($key, $cmd) = @_;
-    return $cache{$key} if exists $cache{$key};
-    chomp(my $v = `$cmd`);
-    $cache{$key} = $v;
-    push @newcache, "$key\t$v\n";
-    return $v;
-};
-my $when = sub {
-    my $oid = shift;
-    $cached->("ct $oid", "git show -s --format=%ct $oid");
-};
-my %parent;
-for my $b (map { $_->[1] } @refrows) {
-    my @best;
-    for my $c (map { $_->[1] } @refrows) {
-        next if $c eq $b;
-        my $rank = $c =~ /^(main|master|MOODLE_\d+_STABLE)$/ ? 1 : 0;
-        my $same = $tip{$c} eq $tip{$b};
-        # A stable/main-like branch is never nested under a feature branch (e.g. one it merged).
-        next if !$rank && $b =~ /^(main|master|MOODLE_\d+_STABLE)$/;
-        # Branches at the same commit: only a stable/main-like branch can be the parent.
-        next if $same && (!$rank || $b =~ /^(main|master|MOODLE_\d+_STABLE)$/);
-        my ($x, $y) = sort $tip{$b}, $tip{$c};
-        my $m = $same ? $tip{$b} : $cached->("mb $x $y", "git merge-base $x $y 2>/dev/null");
-        next if !$m || (!$same && $m eq $tip{$b});
-        my $anc = $m eq $tip{$c};
-        next if !$anc && !$rank;
-        my $up = $c;
-        $up = $parent{$up} while defined $up && $up ne $b;
-        next if defined $up;
-        my @key = ($anc ? 1 : 0, $when->($m), $rank, -$idx{$c});
-        if (!@best || cmp_key(\@key, \@best)) {
-            @best = @key;
-            $parent{$b} = $c;
-        }
-    }
-}
-sub cmp_key {
-    my ($x, $y) = @_;
-    for (0 .. $#$x) {
-        return $x->[$_] > $y->[$_] ? 1 : 0 if $x->[$_] != $y->[$_];
-    }
-    return 0;
-}
-my %children;
-push @{ $children{ $parent{$_->[1]} // '' } }, $_ for @refrows;
-my @ordered = grep { !ref $_ } @rows;
-my %prefix;
-my %count;
-my %cont;
-my $walk;
-$walk = sub {
-    my ($pname, $indent, $depth) = @_;
-    my @kids = @{ $children{$pname} // [] };
-    for my $i (0 .. $#kids) {
-        my $last = $i == $#kids;
-        my $k = $kids[$i];
-        if ($pname ne '') {
-            my $n = $cached->("cnt $tip{$pname} $tip{$k->[1]}", "git rev-list --count $tip{$pname}..$tip{$k->[1]}");
-            $count{$k->[1]} = "$n ";
-        }
-        $prefix{$k->[1]} = $depth ? $indent . ($last ? '`- ' : '|- ') : '';
-        $cont{$k->[1]} = ($depth ? $indent . ($last ? '   ' : '|  ') : '') . (@{ $children{$k->[1]} // [] } ? '|  ' : '');
-        push @ordered, $k;
-        $walk->($k->[1], $depth ? $indent . ($last ? '   ' : '|  ') : '', $depth + 1);
-    }
-};
-$walk->('', '', 0);
-@rows = @ordered;
-$width = 0;
-for my $row (@rows) {
-    next if !ref $row;
-    my $l = length(($prefix{$row->[1]} // '') . ($count{$row->[1]} // '')) + length $row->[1];
-    $width = $l if $l > $width;
-}
-if (@newcache && open(my $out, '>>', $cachefile)) {
-    print $out @newcache;
+
+sub save_cache {
+    return if !@new_cache;
+    open(my $out, '>>', $cache_file) or return;
+    print $out @new_cache;
     close($out);
 }
 
+# ---------------------------------------------------------------------------
+# Working out the tree
+# ---------------------------------------------------------------------------
+
+# The parent of a branch is the closest branch it was forked from, i.e. the
+# one whose merge-base with it is most recent. Returns { branch => parent }.
+sub find_parents {
+    my ($rows, $tips) = @_;
+    my %parent;
+
+    for my $branch (map { $_->{name} } @$rows) {
+        my @best_score;
+        for my $cand (@$rows) {
+            my $score = parent_score($branch, $cand, $tips, \%parent) or next;
+            if (!@best_score || is_better($score, \@best_score)) {
+                @best_score = @$score;
+                $parent{$branch} = $cand->{name};
+            }
+        }
+    }
+    return \%parent;
+}
+
+# Returns a score for how good $cand is as the parent of $branch, or nothing
+# if it can't be the parent.
+sub parent_score {
+    my ($branch, $cand, $tips, $parent) = @_;
+    my $name = $cand->{name};
+    return if $name eq $branch;
+
+    my $is_stable = $name =~ $STABLE_NAME ? 1 : 0;
+    # A stable/main-like branch is never nested under a feature branch,
+    # even one it has merged.
+    return if !$is_stable && $branch =~ $STABLE_NAME;
+
+    my $same_commit = $tips->{$name} eq $tips->{$branch};
+    # Branches on the same commit: only a stable/main-like branch can be the parent.
+    return if $same_commit && (!$is_stable || $branch =~ $STABLE_NAME);
+
+    my $base;
+    if ($same_commit) {
+        $base = $tips->{$branch};
+    } else {
+        my ($x, $y) = sort $tips->{$branch}, $tips->{$name};
+        $base = cached("mb $x $y", "git merge-base $x $y 2>/dev/null");
+        # No common history, or the branch is contained in the candidate.
+        return if !$base || $base eq $tips->{$branch};
+    }
+
+    my $is_ancestor = $base eq $tips->{$name};
+    # Otherwise (merely forked from it) only stable/main-like branches count.
+    return if !$is_ancestor && !$is_stable;
+    return if would_loop($branch, $name, $parent);
+
+    my $base_time = cached("ct $base", "git show -s --format=%ct $base");
+    return [$is_ancestor ? 1 : 0, $base_time, $is_stable, -$cand->{index}];
+}
+
+# Would making $cand the parent of $branch create a cycle?
+sub would_loop {
+    my ($branch, $cand, $parent) = @_;
+    my $up = $cand;
+    $up = $parent->{$up} while defined $up && $up ne $branch;
+    return defined $up;
+}
+
+sub is_better {
+    my ($score, $best) = @_;
+    for my $i (0 .. $#$score) {
+        return $score->[$i] > $best->[$i] if $score->[$i] != $best->[$i];
+    }
+    return 0;
+}
+
+# Returns the layout of each branch ({ name => { prefix, count, cont } }) and
+# the rows in the order they are printed (depth first).
+#   prefix: the tree drawing before the commit count, in ASCII
+#   count:  commits ahead of the parent, e.g. "3 "
+#   cont:   the tree drawing to continue down past this branch's row
+sub build_tree {
+    my ($rows, $parent, $tips) = @_;
+    my %children;
+    push @{ $children{ $parent->{ $_->{name} } // '' } }, $_ for @$rows;
+
+    my (%tree, @order);
+    my $walk;
+    $walk = sub {
+        my ($parent_name, $indent, $depth) = @_;
+        my @kids = @{ $children{$parent_name} // [] };
+
+        for my $i (0 .. $#kids) {
+            my $kid     = $kids[$i];
+            my $name    = $kid->{name};
+            my $is_last = $i == $#kids;
+            my $below   = $depth ? $indent . ($is_last ? '   ' : '|  ') : '';
+
+            my $count = '';
+            if ($parent_name ne '') {
+                my ($from, $to) = ($tips->{$parent_name}, $tips->{$name});
+                $count = cached("cnt $from $to", "git rev-list --count $from..$to") . ' ';
+            }
+            $tree{$name} = {
+                prefix => $depth ? $indent . ($is_last ? '`- ' : '|- ') : '',
+                count  => $count,
+                cont   => $below . (@{ $children{$name} // [] } ? '|  ' : ''),
+            };
+            push @order, $kid;
+            $walk->($name, $below, $depth + 1);
+        }
+    };
+    $walk->('', '', 0);
+    return (\%tree, \@order);
+}
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
 # With links on, a branch's tracker key is shown in front of a message lacking one.
-sub with_key {
-    my ($name, $msg) = @_;
-    return $msg if !$link || $msg =~ /\bMDL-\d+/ || $name !~ /(MDL-\d+)/;
-    return "$1 $msg";
+sub message_with_key {
+    my ($row) = @_;
+    my $message = $row->{message};
+    return $message if !$is_tty || $message =~ /\b$ISSUE_KEY/ || $row->{name} !~ /($ISSUE_KEY)/;
+    return "$1 $message";
 }
 
-# Shrink the message column to the longest message shown.
-my $longest = 0;
-for my $row (grep { ref $_ } @rows) {
-    my $r = $row->[3];
-    $r =~ s/^\[[^\]]*\]\s*//;
-    $r = with_key($row->[1], $r);
-    my $l = length $r;
-    $longest = $l if $l > $longest;
+sub longest {
+    my $max = 0;
+    for (@_) { $max = length $_ if length $_ > $max }
+    return $max;
 }
-$msgwidth = $longest if $longest < $msgwidth;
 
-for my $row (@rows) {
-    if (!ref $row) {
-        print $row;
-        next;
-    }
-    my ($marker, $name, $date, $rest, $sha) = @$row;
-    my $tree = $prefix{$name} // '';
-    my $treelen = length($tree) + length($count{$name} // '');
-    # Draw with box characters (as raw UTF-8 bytes, so column widths stay ASCII based).
-    $tree =~ s/\|-/\xe2\x94\x9c\xe2\x94\x80/g;
-    $tree =~ s/`-/\xe2\x94\x94\xe2\x94\x80/g;
-    $tree =~ s/\|/\xe2\x94\x82/g;
-    $tree .= $count{$name} // '';
-    my $upstream = '';
-    my $other = 0;
-    if ($rest =~ s/^\[([^\/\]:]+)\/([^:\]]+)([^\]]*)\]\s*//) {
+# Column widths, shrunk to fit what is shown.
+sub measure {
+    my ($order, $tree) = @_;
+    my %layout;
+    $layout{name} = longest(map { $tree->{$_->{name}}{prefix} . $tree->{$_->{name}}{count} . $_->{name} } @$order);
+    $layout{sha}  = longest(map { $_->{sha} } @$order);
+    $layout{age}  = longest(map { $_->{age} } @$order);
+    my $message   = longest(map { message_with_key($_) } @$order);
+    $layout{message} = $message < $MAX_MSG_WIDTH ? $message : $MAX_MSG_WIDTH;
+    return %layout;
+}
+
+# Turns the ASCII tree drawing into box characters.
+sub draw_tree {
+    my $tree = shift;
+    $tree =~ s/\|-/$box{tee}/g;
+    $tree =~ s/`-/$box{elbow}/g;
+    $tree =~ s/\|/$box{bar}/g;
+    return $tree;
+}
+
+# Wraps text in a terminal hyperlink to the issue, in blue.
+sub issue_link {
+    my ($key, $text) = @_;
+    return "$colour{blue}\e]8;;$TRACKER_URL$key\e\\$text\e]8;;\e\\$colour{reset}";
+}
+
+# Returns the upstream label and whether it is on a remote other than origin.
+sub upstream_label {
+    my ($row, $info) = @_;
+    my ($raw, $name) = ($row->{upstream}, $row->{name});
+
+    if ($raw =~ /^\[([^\/\]:]+)\/([^:\]]+)([^\]]*)\]$/) {
         my ($remote, $branch, $status) = ($1, $2, $3);
-        $other = 1 if $remote ne 'origin';
-        $upstream = '[' . ($branch eq $name ? $remote : "$remote/$branch") . "$status]";
-    } elsif ($rest =~ s/^(\[[^\]]*\])\s*//) {
-        $upstream = $1;
+        my $label = $branch eq $name ? $remote : "$remote/$branch";
+        return ("[$label$status]", $remote ne 'origin');
     }
-    $upstream = "$orange" . '[not pushed]' . $reset if !$upstream && !$on_origin{$name};
-    $rest = with_key($name, $rest);
-    $rest = substr($rest, 0, $msgwidth - 3) . '...' if length $rest > $msgwidth;
-    my $msg = $rest;
-    if ($upstream) {
-        my $gap = $msgwidth - length($rest) + 4;
-        $msg .= join '', map { $_ && $_ < $gap - 1 && (length($rest) + $_) % 2 == 1 ? "$gray.$reset" : ' ' } 0 .. $gap - 1;
+    return ($raw, 0) if $raw;
+    return ("$colour{orange}\[not pushed]$colour{reset}", 0) if !$info->{on_origin}{$name};
+    return ('', 0);
+}
+
+# The message, padded with a dotted leader to the upstream column.
+sub message_column {
+    my ($row, $has_upstream, $width) = @_;
+    my $message = message_with_key($row);
+    $message = substr($message, 0, $width - 3) . '...' if length $message > $width;
+
+    my $text = $message;
+    if ($has_upstream) {
+        my $gap = $width - length($message) + 4;
+        $text .= join '', map {
+            $_ && $_ < $gap - 1 && (length($message) + $_) % 2 == 1 ? "$colour{gray}.$colour{reset}" : ' '
+        } 0 .. $gap - 1;
     }
-    my $inmsg = $link && $msg =~ s/\b(MDL-\d+)/$blue\e]8;;$tracker$1\e\\$1\e]8;;\e\\$reset/;
-    my $agecolor = !$link ? '' : ($secs{$name} // 0) >= 42 * 86400 ? $red : ($secs{$name} // 0) >= 14 * 86400 ? $orange : '';
-    my $color = !$on_origin{$name} ? $orange : ($theirs{$name} || $other) ? $magenta : $marker =~ /\*/ ? $green : '';
-    my $reset_name = $color ? $reset : '';
-    print $color . $marker . $tree . $name . $reset_name . (' ' x ($width - $treelen - length $name)) . " "
-        . $sha . (' ' x ($shawidth - length $sha)) . " " . $agecolor . $date . ($agecolor ? $reset : '') . (' ' x ($agewidth - length $date)) . "  " . $msg . $upstream . "\n";
-    if (!$inmsg && $name =~ /(MDL-\d+)/) {
-        my $issue = $1;
-        my $c = $cont{$name} // '';
-        my $clen = length $c;
-        $c =~ s/\|/\xe2\x94\x82/g;
-        print ' ' x length($marker), $c, ' ' x ($width - $clen + 1 + $shawidth + 1 + $agewidth + 2), ($link ? "$blue\e]8;;$tracker$issue\e\\$issue\e]8;;\e\\$reset" : "$blue$tracker$issue$reset"), "\n";
-    }
+
+    my $linked = $is_tty && $text =~ s/\b($ISSUE_KEY)/issue_link($1, $1)/e;
+    return ($text, $linked);
+}
+
+sub age_colour {
+    my $secs = shift;
+    return '' if !$is_tty;
+    return $colour{red}    if $secs >= $RED_AFTER;
+    return $colour{orange} if $secs >= $ORANGE_AFTER;
+    return '';
+}
+
+sub name_colour {
+    my ($row, $info, $other_remote) = @_;
+    my $name = $row->{name};
+    return $colour{orange}  if !$info->{on_origin}{$name};
+    return $colour{magenta} if $info->{others}{$name} || $other_remote;
+    return $colour{green}   if $row->{marker} =~ /\*/;
+    return '';
+}
+
+sub print_branch {
+    my ($row, $tree, $layout, $info) = @_;
+    my $name = $row->{name};
+    my $node = $tree->{$name};
+
+    my ($upstream, $other_remote) = upstream_label($row, $info);
+    my ($message, $has_link) = message_column($row, $upstream ne '', $layout->{message});
+
+    my $name_colour = name_colour($row, $info, $other_remote);
+    my $age_colour  = age_colour($row->{secs});
+    my $name_cell   = $row->{marker} . draw_tree($node->{prefix}) . $node->{count} . $name;
+    my $name_pad    = ' ' x ($layout->{name} - length($node->{prefix} . $node->{count} . $name));
+    my $sha_pad     = ' ' x ($layout->{sha} - length $row->{sha});
+    my $age_pad     = ' ' x ($layout->{age} - length $row->{age});
+
+    print $name_colour . $name_cell . ($name_colour ? $colour{reset} : '') . $name_pad . ' '
+        . $row->{sha} . $sha_pad . ' '
+        . $age_colour . $row->{age} . ($age_colour ? $colour{reset} : '') . $age_pad . '  '
+        . $message . $upstream . "\n";
+
+    # Without a link in the message, the branch's issue goes on its own line below.
+    return if $has_link || $name !~ /($ISSUE_KEY)/;
+    my $issue = $1;
+    my $cont  = $node->{cont};
+    my $indent = ' ' x length($row->{marker}) . draw_tree($cont)
+        . ' ' x ($layout->{name} - length($cont) + 1 + $layout->{sha} + 1 + $layout->{age} + 2);
+    print $indent . ($is_tty ? issue_link($issue, $issue) : "$colour{blue}$TRACKER_URL$issue$colour{reset}"), "\n";
 }
