@@ -9,3 +9,7 @@ When mentioning GitHub issues or pull requests, always use full URLs (e.g. https
 Never run `php public/admin/tool/phpunit/cli/util.php --buildcomponentconfigs`. It litters every plugin repo with untracked `phpunit.xml` and `tests/phpunit.xml` files. Run tests with the root `phpunit.xml` instead, e.g. `vendor/bin/phpunit path/to/tests/foo_test.php`.
 
 Always bump the version number (`version.php`, or `$plugin->version`) by incrementing it by exactly one (the last digit, e.g. 2026051228 -> 2026051229), never jumping to a new date, whenever you add, change or remove a lang string, in any plugin or in core, so the string cache is invalidated and the upgrade runs. Afterwards run the PHPUnit delta upgrade (`util.php --upgrade`).
+
+For plugins (not core), also always bump the version by one on any change at all, because our CI requires it. Core only needs a bump for lang string changes.
+
+Jira (Moodle tracker): credentials for moodle.atlassian.net are in ~/.netrc, so use `curl -n` against the REST API (e.g. `https://moodle.atlassian.net/rest/api/2/issue/MDL-12345/comment` with a JSON `body`; v2 accepts Jira wiki markup). Never print the contents of ~/.netrc.
