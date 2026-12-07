@@ -1,0 +1,44 @@
+#!/bin/bash
+# Delete local branches that are already merged into HEAD.
+#
+# A branch is considered merged if any of these is true:
+#   - it is an ancestor of HEAD (git branch --merged)
+#   - every commit has an equivalent patch on HEAD (rebased / cherry-picked)
+#   - its upstream was deleted on the remote (shown as [gone], e.g. squash-merged PRs)
+#
+# Usage: git branch-delete-merged [-n]
+#   -n  dry run, only list what would be deleted
+
+dryrun=0
+while getopts "n" opt; do
+    case $opt in
+        n) dryrun=1 ;;
+        *) echo "Usage: git branch-delete-merged [-n]" >&2; exit 1 ;;
+    esac
+done
+
+protected='^(main|master|.*STABLE.*)$'
+current=$(git rev-parse --abbrev-ref HEAD) || exit 1
+
+git for-each-ref --format='%(refname:short)|%(upstream:track)' refs/heads | while IFS='|' read -r branch track; do
+    [[ "$branch" == "$current" ]] && continue
+    [[ "$branch" =~ $protected ]] && continue
+
+    reason=""
+    if git merge-base --is-ancestor "$branch" HEAD; then
+        reason="merged"
+    elif [[ -z "$(git cherry HEAD "$branch" | grep '^+')" ]]; then
+        reason="equivalent patches on $current"
+    elif [[ "$track" == "[gone]" ]]; then
+        reason="upstream gone"
+    fi
+
+    [[ -z "$reason" ]] && continue
+
+    if [[ $dryrun -eq 1 ]]; then
+        echo "Would delete $branch ($reason)"
+    else
+        echo "Deleting $branch ($reason)"
+        git branch -D "$branch" > /dev/null
+    fi
+done
