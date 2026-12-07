@@ -12,4 +12,4 @@ Always bump the version number (`version.php`, or `$plugin->version`) by increme
 
 For plugins (not core), also always bump the version by one on any change at all, because our CI requires it. Core only needs a bump for lang string changes.
 
-Jira (Moodle tracker): credentials for moodle.atlassian.net are in ~/.netrc, so use `curl -n` against the REST API (e.g. `https://moodle.atlassian.net/rest/api/2/issue/MDL-12345/comment` with a JSON `body`; v2 accepts Jira wiki markup). Never print the contents of ~/.netrc.
+Jira (Moodle tracker): credentials for moodle.atlassian.net are in ~/.netrc, so use `curl -n` against the REST API (e.g. `https://moodle.atlassian.net/rest/api/2/issue/MDL-12345/comment` with a JSON `body`; v2 accepts Jira wiki markup). Never print the contents of ~/.netrc. Never post test steps as a comment: always put them in the "Testing Instructions" field (customfield_10214) with a PUT to the issue.
