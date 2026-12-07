@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # List branches like `git branch -vv`, sorted by commit date, as a tree showing
 # where each branch was forked from. Each line has:
-#  - the branch name, prefixed by the number of commits it is ahead of its parent
+#  - the branch name, prefixed by the commits it is ahead of (+n) and behind (-n) its parent
 #  - the short hash and a compact age ("3d", "7w"), orange after 2 weeks, red after 6
 #  - the last commit message, then the upstream state ([origin], [ahead 1], ...)
 #  - Jira keys (MDL-123) as clickable terminal links when writing to a terminal
@@ -258,14 +258,17 @@ sub build_tree {
             my $is_last = $i == $#kids;
             my $below   = $depth ? $indent . ($is_last ? '   ' : '|  ') : '';
 
-            my $count = '';
+            my ($count, $counts) = ('', undef);
             if ($parent_name ne '') {
                 my ($from, $to) = ($tips->{$parent_name}, $tips->{$name});
-                $count = cached("cnt $from $to", "git rev-list --count $from..$to") . ' ';
+                my ($behind, $ahead) = split ' ', cached("lr $from $to", "git rev-list --left-right --count $from...$to");
+                $count = "+$ahead " . ($behind ? "-$behind " : '');
+                $counts = [$ahead, $behind];
             }
             $tree{$name} = {
                 prefix => $depth ? $indent . ($is_last ? '`- ' : '|- ') : '',
                 count  => $count,
+                counts => $counts,
                 cont   => $below . (@{ $children{$name} // [] } ? '|  ' : ''),
             };
             push @order, $kid;
@@ -371,6 +374,16 @@ sub name_colour {
     return '';
 }
 
+# The "+4 -14 " commit counts, green for ahead and red for behind, then back to the name colour.
+sub coloured_count {
+    my ($node, $name_colour) = @_;
+    return $node->{count} if !$is_tty || !$node->{counts};
+    my ($ahead, $behind) = @{ $node->{counts} };
+    return "$colour{green}+$ahead$colour{reset} "
+        . ($behind ? "$colour{red}-$behind$colour{reset} " : '')
+        . $name_colour;
+}
+
 sub print_branch {
     my ($row, $tree, $layout, $info) = @_;
     my $name = $row->{name};
@@ -381,7 +394,7 @@ sub print_branch {
 
     my $name_colour = name_colour($row, $info, $other_remote);
     my $age_colour  = age_colour($row->{secs});
-    my $name_cell   = $row->{marker} . draw_tree($node->{prefix}) . $node->{count} . $name;
+    my $name_cell   = $row->{marker} . draw_tree($node->{prefix}) . coloured_count($node, $name_colour) . $name;
     my $name_pad    = ' ' x ($layout->{name} - length($node->{prefix} . $node->{count} . $name));
     my $sha_pad     = ' ' x ($layout->{sha} - length $row->{sha});
     my $age_pad     = ' ' x ($layout->{age} - length $row->{age});
