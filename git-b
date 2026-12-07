@@ -96,12 +96,15 @@ my %parent;
 for my $b (map { $_->[1] } @refrows) {
     my @best;
     for my $c (map { $_->[1] } @refrows) {
-        next if $c eq $b || $tip{$c} eq $tip{$b};
-        my ($x, $y) = sort $tip{$b}, $tip{$c};
-        my $m = $cached->("mb $x $y", "git merge-base $x $y 2>/dev/null");
-        next if !$m || $m eq $tip{$b};
-        my $anc = $m eq $tip{$c};
+        next if $c eq $b;
         my $rank = $c =~ /^(main|master|MOODLE_\d+_STABLE)$/ ? 1 : 0;
+        my $same = $tip{$c} eq $tip{$b};
+        # Branches at the same commit: only a stable/main-like branch can be the parent.
+        next if $same && (!$rank || $b =~ /^(main|master|MOODLE_\d+_STABLE)$/);
+        my ($x, $y) = sort $tip{$b}, $tip{$c};
+        my $m = $same ? $tip{$b} : $cached->("mb $x $y", "git merge-base $x $y 2>/dev/null");
+        next if !$m || (!$same && $m eq $tip{$b});
+        my $anc = $m eq $tip{$c};
         next if !$anc && !$rank;
         my $up = $c;
         $up = $parent{$up} while defined $up && $up ne $b;
