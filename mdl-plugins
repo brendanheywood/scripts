@@ -28,13 +28,13 @@ if [ -f "$exclude" ]; then
     done < "$exclude"
 fi
 
-# Nothing found: if we're inside a nested repo that a parent repo excludes
-# (i.e. we are ourselves a plugin), run on the parent Moodle repo instead.
+# Nothing found: if we're inside a nested repo with a parent repo (i.e. we are
+# ourselves a plugin), run on the parent Moodle repo instead. The plugin need
+# not be in the parent's exclude list.
 if [ ${#plugins[@]} -eq 0 ]; then
     parent=$(git -C "$root/.." rev-parse --show-toplevel 2>/dev/null || true)
-    if [ -n "$parent" ] && [ "$parent" != "$root" ] &&
-        git -C "$parent" check-ignore -q "$root" 2>/dev/null; then
-        echo "Inside excluded nested repo of $parent, running there" >&2
+    if [ -n "$parent" ] && [ "$parent" != "$root" ]; then
+        echo "Inside nested repo of $parent, running there" >&2
         exec "$0" "$parent"
     fi
 fi
