@@ -193,13 +193,13 @@ sub parent_score {
     return if $name eq $branch;
 
     my $is_stable = $name =~ $STABLE_NAME ? 1 : 0;
-    # A stable/main-like branch is never nested under a feature branch,
-    # even one it has merged.
-    return if !$is_stable && $branch =~ $STABLE_NAME;
+    # Stable/main-like branches are always top level, never nested under
+    # another branch.
+    return if $branch =~ $STABLE_NAME;
 
     my $same_commit = $tips->{$name} eq $tips->{$branch};
     # Branches on the same commit: only a stable/main-like branch can be the parent.
-    return if $same_commit && (!$is_stable || $branch =~ $STABLE_NAME);
+    return if $same_commit && !$is_stable;
 
     my $base;
     if ($same_commit) {
