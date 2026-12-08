@@ -36,6 +36,7 @@ my %box = (
     tee   => "\xe2\x94\x9c\xe2\x94\x80",
     elbow => "\xe2\x94\x94\xe2\x94\x80",
     bar   => "\xe2\x94\x82",
+    tick  => "\xe2\x9c\x93",
 );
 
 main();
@@ -207,8 +208,9 @@ sub parent_score {
     } else {
         my ($x, $y) = sort $tips->{$branch}, $tips->{$name};
         $base = cached("mb $x $y", "git merge-base $x $y 2>/dev/null");
-        # No common history, or the branch is contained in the candidate.
-        return if !$base || $base eq $tips->{$branch};
+        # No common history, or the branch is contained in the candidate. A
+        # branch already merged into a stable branch still nests under it, as +0.
+        return if !$base || ($base eq $tips->{$branch} && !$is_stable);
     }
 
     my $is_ancestor = $base eq $tips->{$name};
@@ -262,7 +264,8 @@ sub build_tree {
             if ($parent_name ne '') {
                 my ($from, $to) = ($tips->{$parent_name}, $tips->{$name});
                 my ($behind, $ahead) = split ' ', cached("lr $from $to", "git rev-list --left-right --count $from...$to");
-                $count = "+$ahead " . ($behind ? "-$behind " : '');
+                # A merged branch (nothing ahead) gets a tick, drawn in place of "v".
+                $count = ($ahead ? "+$ahead " : "v ") . ($behind ? "-$behind " : '');
                 $counts = [$ahead, $behind];
             }
             $tree{$name} = {
@@ -377,9 +380,13 @@ sub name_colour {
 # The "+4 -14 " commit counts, green for ahead and red for behind, then back to the name colour.
 sub coloured_count {
     my ($node, $name_colour) = @_;
-    return $node->{count} if !$is_tty || !$node->{counts};
-    my ($ahead, $behind) = @{ $node->{counts} };
-    return "$colour{green}+$ahead$colour{reset} "
+    my ($ahead, $behind) = @{ $node->{counts} // [] };
+    my $ahead_text = $ahead ? "+$ahead" : $box{tick};
+    if (!$is_tty || !$node->{counts}) {
+        return $node->{count} if !$node->{counts} || $ahead;
+        return "$box{tick} " . ($behind ? "-$behind " : '');
+    }
+    return "$colour{green}$ahead_text$colour{reset} "
         . ($behind ? "$colour{red}-$behind$colour{reset} " : '')
         . $name_colour;
 }
