@@ -271,6 +271,12 @@ def main():
                        (vid, t.strftime('%Y-%m-%d %H:%M:%S'), url,
                         domain, title, dur / 1e6, tr, wr_number(url, title), jira_key(url, title)))
         db.commit()
+        # WR titles from any day, for WRs only seen via a generic-titled page today
+        all_wr_titles = {}
+        for (title,) in db.execute("SELECT title FROM h.urls WHERE title LIKE 'WR #%' ORDER BY last_visit_time"):
+            m = re.match(r'WR #(\d+)', title)
+            if m:
+                all_wr_titles[int(m.group(1))] = title
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -284,7 +290,7 @@ def main():
         return dot / (na * nb) if na and nb else 0
 
     visits = []
-    wr_titles = {}
+    wr_titles = dict(all_wr_titles)
     for vt, url, domain, title, wr, jira, dur in db.execute(
             'SELECT visit_time, url, domain, title, wr, jira, duration_s FROM visits ORDER BY visit_time'):
         t = (datetime.strptime(vt, '%Y-%m-%d %H:%M:%S') - day).total_seconds() / 60
