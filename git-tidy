@@ -1,0 +1,32 @@
+#!/bin/bash
+# Tidy up after a merged PR.
+#
+# Switches to the most recent stable branch (highest MOODLE_nnn_STABLE on origin, otherwise main or master),
+# pulls it, deletes the local branches which are merged, and prunes stale remote branches.
+#
+# Usage: git tidy
+
+set -e
+
+# Prune first so branches whose upstream was deleted show as gone when finding merged branches.
+git branch-prune-remote
+
+stable=$(git for-each-ref --format='%(refname:lstrip=3)' 'refs/remotes/origin/MOODLE_*_STABLE' | sort -V | tail -n 1)
+if [[ -z "$stable" ]]; then
+    for candidate in main master; do
+        if git show-ref --verify --quiet "refs/remotes/origin/$candidate"; then
+            stable=$candidate
+            break
+        fi
+    done
+fi
+if [[ -z "$stable" ]]; then
+    echo "No stable, main or master branch found on origin" >&2
+    exit 1
+fi
+
+echo "Switching to $stable"
+git checkout "$stable"
+git pull --ff-only
+
+git branch-delete-merged
