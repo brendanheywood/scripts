@@ -1,5 +1,7 @@
 For Moodle PHPUnit in Docker, after a code or version change run `php public/admin/tool/phpunit/cli/util.php --upgrade` (the delta upgrade) rather than a full `php public/admin/tool/phpunit/cli/init.php`.
 
+In dev, if `util.php --upgrade` fails with "Cannot downgrade <plugin> from X to Y" (a plugin checkout older than the PHPUnit DB), reset that plugin's version in the PHPUnit tables (e.g. `docker exec main-db psql -U moodle_user -d main -c "update phpu_config_plugins set value='<lower version>' where plugin='<plugin>' and name='version'"`, using the `phpunit_prefix` from config.php) and re-run `--upgrade`, rather than doing a full `init.php`.
+
 Always look for a running Docker container for the project (e.g. `docker ps`) and run PHPUnit and Behat tests inside it, rather than on the host.
 
 Always run PHP CLI scripts (phpunit, behat, admin/cli/*.php, ad-hoc scripts) inside the Docker container as the web server user (e.g. `docker exec -u www-data ...`), never as root. Root-run CLIs create root-owned files in dataroot/cache that PHP-FPM then cannot delete or overwrite.
