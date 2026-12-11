@@ -386,9 +386,18 @@ sub coloured_count {
         return $node->{count} if !$node->{counts} || $ahead;
         return "$box{tick} " . ($behind ? "-$behind " : '');
     }
-    return "$colour{green}$ahead_text$colour{reset} "
-        . ($behind ? "$colour{red}-$behind$colour{reset} " : '')
-        . $name_colour;
+    return "$colour{green}$ahead_text$colour{reset}$name_colour "
+        . ($behind ? "$colour{red}-$behind$colour{reset}$name_colour " : '');
+}
+
+# The checked out branch is shown in its usual colours, inverted. Resets inside
+# the text would cancel the inversion, so it is switched back on after each.
+sub highlight_current {
+    my ($row, $text) = @_;
+    return $text if !$is_tty || $row->{marker} !~ /\*/;
+    my $reverse = "\e[7m";
+    $text =~ s/\Q$colour{reset}\E/$colour{reset}$reverse/g;
+    return $reverse . $text;
 }
 
 sub print_branch {
@@ -401,7 +410,7 @@ sub print_branch {
 
     my $name_colour = name_colour($row, $info, $other_remote);
     my $age_colour  = age_colour($row->{secs});
-    my $name_cell   = $row->{marker} . draw_tree($node->{prefix}) . coloured_count($node, $name_colour) . $name;
+    my $name_cell   = $row->{marker} . draw_tree($node->{prefix}) . highlight_current($row, coloured_count($node, $name_colour) . $name);
     my $name_pad    = ' ' x ($layout->{name} - length($node->{prefix} . $node->{count} . $name));
     my $sha_pad     = ' ' x ($layout->{sha} - length $row->{sha});
     my $age_pad     = ' ' x ($layout->{age} - length $row->{age});
