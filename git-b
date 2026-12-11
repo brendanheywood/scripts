@@ -13,6 +13,9 @@ use warnings;
 
 my $TRACKER_URL    = 'https://moodle.atlassian.net/browse/';
 my $MAX_MSG_WIDTH  = 72;
+my $GAP_WIDTH      = 4;    # space after the message before the upstream, cut to 1 first when short of room
+my $MIN_MSG_WIDTH  = 30;   # the message is shrunk to this before the branch name is
+my $MIN_NAME_WIDTH = 12;   # and the branch name is never shrunk below this
 my $ORANGE_AFTER   = 14 * 86400;
 my $RED_AFTER      = 42 * 86400;
 my $STABLE_NAME    = qr/^(?:main|master|MOODLE_\d+_STABLE)$/;
@@ -50,7 +53,7 @@ sub main {
     my ($tree, $order) = build_tree($rows, $parent, $tips);
     save_cache();
 
-    my %layout = measure($order, $tree);
+    my %layout = measure($order, $tree, $info);
     print @$other_lines;
     print_branch($_, $tree, \%layout, $info) for @$order;
 }
@@ -300,16 +303,79 @@ sub longest {
     return $max;
 }
 
-# Column widths, shrunk to fit what is shown.
+# The width of the terminal, or nothing when not writing to one.
+sub terminal_width {
+    return if !$is_tty;
+    return $ENV{GIT_B_WIDTH} if $ENV{GIT_B_WIDTH};
+    my ($rows, $cols) = split ' ', (`stty size </dev/tty 2>/dev/null` // '');
+    return $cols if $cols;
+    chomp(my $tput = `tput cols 2>/dev/null` // '');
+    return $tput || undef;
+}
+
+sub visible_length {
+    my $text = shift;
+    $text =~ s/\e\][^\e]*\e\\//g;
+    $text =~ s/\e\[[0-9;]*m//g;
+    return length $text;
+}
+
+# Column widths, shrunk to fit what is shown, and then to fit the terminal so
+# rows don't wrap: first the commit message, then the branch name.
 sub measure {
-    my ($order, $tree) = @_;
+    my ($order, $tree, $info) = @_;
     my %layout;
     $layout{name} = longest(map { $tree->{$_->{name}}{prefix} . $tree->{$_->{name}}{count} . $_->{name} } @$order);
     $layout{sha}  = longest(map { $_->{sha} } @$order);
     $layout{age}  = longest(map { $_->{age} } @$order);
     my $message   = longest(map { message_with_key($_) } @$order);
     $layout{message} = $message < $MAX_MSG_WIDTH ? $message : $MAX_MSG_WIDTH;
+    $layout{gap}     = $GAP_WIDTH;
+
+    my $term = terminal_width() or return %layout;
+    my $upstream = 0;
+    for (@$order) {
+        my ($label) = upstream_label($_, $info);
+        $upstream = visible_length($label) if visible_length($label) > $upstream;
+    }
+    # marker, name, sha and age columns with their gaps, the message, then the dotted gap and upstream
+    my $needed = sub {
+        return 2 + $layout{name} + 1 + $layout{sha} + 1 + $layout{age} + 2 + $layout{message} + ($upstream ? $layout{gap} + $upstream : 0);
+    };
+    my $over = $needed->() - ($term - 1);   # a full-width row can still wrap
+    return %layout if $over <= 0;
+
+    if ($upstream) {
+        my $gap_cut = $layout{gap} - 1;
+        $gap_cut = $over if $over < $gap_cut;
+        $layout{gap} -= $gap_cut;
+        $over -= $gap_cut;
+        return %layout if $over <= 0;
+    }
+
+    # Shrink whichever of the message and the branch name is longer, so they get shorter together.
+    # The tree and counts stay, so the name can only shrink as far as they allow.
+    my $fixed = longest(map { length($tree->{$_->{name}}{prefix} . $tree->{$_->{name}}{count}) } @$order);
+    my $min_name = $fixed + $MIN_NAME_WIDTH;
+    while ($over > 0) {
+        my $can_message = $layout{message} > $MIN_MSG_WIDTH;
+        my $can_name    = $layout{name} > $min_name;
+        last if !$can_message && !$can_name;
+        if ($can_message && (!$can_name || $layout{message} >= $layout{name} - $fixed)) {
+            $layout{message}--;
+        } else {
+            $layout{name}--;
+        }
+        $over--;
+    }
     return %layout;
+}
+
+# Shortens text to the width with "...", if it is longer.
+sub truncate_text {
+    my ($text, $width) = @_;
+    return $text if length $text <= $width;
+    return substr($text, 0, $width - 3) . '...';
 }
 
 # Turns the ASCII tree drawing into box characters.
@@ -352,13 +418,13 @@ sub upstream_label {
 
 # The message, padded with a dotted leader to the upstream column.
 sub message_column {
-    my ($row, $has_upstream, $width) = @_;
+    my ($row, $has_upstream, $width, $gap_width) = @_;
     my $message = message_with_key($row);
     $message = substr($message, 0, $width - 3) . '...' if length $message > $width;
 
     my $text = $message;
     if ($has_upstream) {
-        my $gap = $width - length($message) + 4;
+        my $gap = $width - length($message) + $gap_width;
         $text .= join '', map {
             $_ && $_ < $gap - 1 && (length($message) + $_) % 2 == 1 ? "$colour{gray}.$colour{reset}" : ' '
         } 0 .. $gap - 1;
@@ -414,12 +480,13 @@ sub print_branch {
     my $node = $tree->{$name};
 
     my ($upstream, $other_remote) = upstream_label($row, $info);
-    my ($message, $has_link) = message_column($row, $upstream ne '', $layout->{message});
+    my ($message, $has_link) = message_column($row, $upstream ne '', $layout->{message}, $layout->{gap});
 
     my $name_colour = name_colour($row, $info, $other_remote);
     my $age_colour  = age_colour($row->{secs});
-    my $name_cell   = $row->{marker} . draw_tree($node->{prefix}) . highlight_current($row, coloured_count($node, $name_colour) . $name);
-    my $name_pad    = ' ' x ($layout->{name} - length($node->{prefix} . $node->{count} . $name));
+    my $shown_name  = truncate_text($name, $layout->{name} - length($node->{prefix} . $node->{count}));
+    my $name_cell   = $row->{marker} . draw_tree($node->{prefix}) . highlight_current($row, coloured_count($node, $name_colour) . $shown_name);
+    my $name_pad    = ' ' x ($layout->{name} - length($node->{prefix} . $node->{count} . $shown_name));
     my $sha_pad     = ' ' x ($layout->{sha} - length $row->{sha});
     my $age_pad     = ' ' x ($layout->{age} - length $row->{age});
 
