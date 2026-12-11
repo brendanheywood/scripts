@@ -1,14 +1,44 @@
 #!/usr/bin/perl
 #
 # Pushes a feature branch (off main) to your fork and records the
-# repository, branch and diff url on the MDL Jira issue. Like git backport
-# but without any cherry-picking onto stable branches.
+# repository, branch and diff url on the MDL Jira issue.
+#
+# If the tracker issue is a Bug it is also backported (with git backport) onto
+# every stable branch that still gets general bug fixes. Anything else (an
+# improvement, new feature, task...) is only pushed for main.
 
 use strict;
+use FindBin;
+use Getopt::Long;
 use JSON::PP;
+use POSIX qw(strftime);
 
-if (@ARGV && $ARGV[0] =~ /^(-h|--help)$/) {
-    print "mdl-push [name-of-feature-branch]   (defaults to the current branch, must start with MDL-nnnn)\n";
+# When general (bug fix) support ends for each stable branch, from
+# https://moodledev.io/general/releases - add a line when a new stable is branched.
+my %GENERAL_SUPPORT_ENDS = (
+    MOODLE_405_STABLE => '2025-10-06',
+    MOODLE_501_STABLE => '2026-10-05',
+    MOODLE_502_STABLE => '2027-04-19',
+    MOODLE_503_STABLE => '2027-10-04',
+    MOODLE_600_STABLE => '2028-04-18',
+    MOODLE_601_STABLE => '2028-10-03',
+);
+
+my ($no_backport, $dry_run, $backport_list, $help);
+GetOptions('no-backport' => \$no_backport, 'backport=s' => \$backport_list, 'dry-run' => \$dry_run, 'help|h' => \$help)
+    or die "Bad options, see mdl-push --help\n";
+
+if ($help) {
+    print <<'USAGE';
+mdl-push [options] [name-of-feature-branch]
+
+The branch defaults to the current branch and must start with MDL-nnnn.
+Bugs are backported to the stable branches still getting bug fixes.
+
+  --no-backport              only push for main, even if the issue is a bug
+  --backport=BRANCH[,BRANCH] backport onto these stable branches instead of the supported ones
+  --dry-run                  show what would be done, without pushing or touching Jira
+USAGE
     exit;
 }
 
@@ -100,6 +130,27 @@ sub add_label {
                        : "Jira: adding label '$label' to $issue failed (HTTP $code): $out\n";
 }
 
+# The Jira issue type, e.g. "Bug" or "Improvement"
+sub issue_type {
+    return '' unless $issue;
+    my ($code, $out) = jira_curl('GET', "/rest/api/2/issue/$issue?fields=issuetype");
+    if ($code != 200) { print "Jira: could not read the type of $issue (HTTP $code)\n"; return ''; }
+    return decode_json($out)->{fields}{issuetype}{name} // '';
+}
+
+# Stable branches that exist upstream and still get general bug fixes today
+sub supported_stables {
+    my $today = strftime('%Y-%m-%d', localtime);
+    my @existing = map { /\/(MOODLE_\d+_STABLE)$/ ? $1 : () }
+        `git branch -r --list '$upstream/MOODLE_*_STABLE'`;
+    my @supported = grep { exists $GENERAL_SUPPORT_ENDS{$_} && $GENERAL_SUPPORT_ENDS{$_} ge $today } sort @existing;
+
+    my ($newest) = sort { $b cmp $a } @existing;
+    print "Warning: $newest is not in \%GENERAL_SUPPORT_ENDS, so the supported stables may be out of date\n"
+        if $newest && !exists $GENERAL_SUPPORT_ENDS{$newest};
+    return @supported;
+}
+
 print "Feature = $feature\n";
 system('git', 'rev-parse', '--verify', '--quiet', "refs/heads/$feature") == 0
     or die "No local branch '$feature'\n";
@@ -114,19 +165,46 @@ $mainbase = `git rev-parse --short=8 $mainbase`;
 chomp $mainbase;
 die "Could not find a merge base with $upstream/main\n" unless $mainbase;
 
+my @backports;
+if ($no_backport) {
+    print "Backports: skipped (--no-backport)\n";
+} elsif ($backport_list) {
+    @backports = split /,/, $backport_list;
+} else {
+    my $type = issue_type();
+    if ($type eq 'Bug') {
+        @backports = supported_stables();
+        print "$issue is a Bug, backporting to: " . (join(', ', @backports) || 'no supported stable branches found') . "\n";
+    } else {
+        print "$issue is " . ($type ? "a $type" : "of unknown type") . ", so it is only pushed for main\n" if $issue;
+    }
+}
+
+if ($dry_run) {
+    print "Dry run: would push $fork $feature" . (@backports ? " and run: git backport $feature @backports" : '') . "\n";
+    exit;
+}
+
 print "git push -f $fork $feature\n";
 system('git', 'push', '-f', $fork, $feature) == 0 or die "push to $fork failed\n";
 
 my $url = "https://github.com/moodle/moodle/compare/$mainbase...$githubrepo:$feature";
 print "\n\nDiff url $url\n\n";
 
-if ($issue) {
+if (!$issue) {
+    print "Jira: branch name doesn't start with MDL-nnnn, skipping update\n";
+}
+
+# git backport records the main diff as well as the backports in Jira, then ends up back on the feature branch
+my $backport_failed = 0;
+if (@backports) {
+    $backport_failed = system("$FindBin::Bin/git-backport", $feature, @backports) != 0;
+} elsif ($issue) {
     update_jira(
         'Pull from Repository' => "https://github.com/$githubrepo/moodle",
         'Pull main Branch'     => $feature,
         'Pull main Diff URL'   => $url,
     );
-    add_label('cime');
-} else {
-    print "Jira: branch name doesn't start with MDL-nnnn, skipping update\n";
 }
+add_label('cime') if $issue;
+exit 1 if $backport_failed;
