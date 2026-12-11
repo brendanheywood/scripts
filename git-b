@@ -327,6 +327,14 @@ sub issue_link {
     return "$colour{blue}\e]8;;$TRACKER_URL$key\e\\$text\e]8;;\e\\$colour{reset}";
 }
 
+# ": ahead 273, behind 1" => ": -273, +1", seen from the remote: green + and red -
+sub upstream_status {
+    my $status = shift;
+    $status =~ s/\bahead (\d+)/$colour{red}-$1$colour{reset}/;
+    $status =~ s/\bbehind (\d+)/$colour{green}+$1$colour{reset}/;
+    return $status;
+}
+
 # Returns the upstream label and whether it is on a remote other than origin.
 sub upstream_label {
     my ($row, $info) = @_;
@@ -335,7 +343,7 @@ sub upstream_label {
     if ($raw =~ /^\[([^\/\]:]+)\/([^:\]]+)([^\]]*)\]$/) {
         my ($remote, $branch, $status) = ($1, $2, $3);
         my $label = $branch eq $name ? $remote : "$remote/$branch";
-        return ("[$label$status]", $remote ne 'origin');
+        return ("[$label" . upstream_status($status) . "]", $remote ne 'origin');
     }
     return ($raw, 0) if $raw;
     return ("$colour{orange}\[not pushed]$colour{reset}", 0) if !$info->{on_origin}{$name};
